@@ -2,6 +2,7 @@ import type { TextContent } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import {
 	getShellConfig,
+	SHELL_COMMAND_ENV_VAR,
 	SettingsManager,
 	type ExtensionAPI,
 	type ExtensionContext,
@@ -39,6 +40,13 @@ function liveText(run: RunSnapshot, chunk: LiveChunk & { streamEnded?: boolean }
 	return `[${[run.id, ...flags].join(" · ")}]${chunk.suppressed ? "" : `\n${chunk.text}`}`;
 }
 
+export function shellCommand(shell: ReturnType<typeof getShellConfig>, command: string, env: NodeJS.ProcessEnv = {}) {
+	const argv = [shell.shell, ...shell.args];
+	if (shell.commandTransport === "env") return { argv, env: { ...env, [SHELL_COMMAND_ENV_VAR]: command } };
+	if (shell.commandTransport === "stdin") return { argv, env, stdin: command };
+	return { argv: [...argv, command], env };
+}
+
 function registerTools(pi: ExtensionAPI, manager: MonitorManager): void {
 	pi.registerTool({
 		name: "monitor",
@@ -56,14 +64,18 @@ function registerTools(pi: ExtensionAPI, manager: MonitorManager): void {
 			const shell = getShellConfig(settings.getShellPath());
 			const prefix = settings.getShellCommandPrefix();
 			const command = prefix ? `${prefix}\n${params.command}` : params.command;
-			const run = manager.run(
-				shell.commandTransport === "stdin" ? [shell.shell, ...shell.args] : [shell.shell, ...shell.args, command],
-				{
-					command: params.command,
-					cwd: ctx.cwd,
-					...(shell.commandTransport === "stdin" ? { stdin: command } : {}),
-				},
-			);
+			// Resolve these per invocation, just like Pi's bash tool, not from an outer Pi's environment.
+			const run = manager.run({
+				command: params.command,
+				cwd: ctx.cwd,
+				...shellCommand(shell, command, {
+					PI_SESSION_ID: ctx.sessionManager.getSessionId(),
+					PI_SESSION_FILE: ctx.sessionManager.getSessionFile(),
+					PI_PROVIDER: ctx.model?.provider,
+					PI_MODEL: ctx.model?.id,
+					PI_REASONING_LEVEL: ctx.thinkingLevel,
+				}),
+			});
 			return {
 				content: [{ type: "text", text: `Started ${run.id}. Its output arrives as later messages, which wake you if you have ended your turn.` }],
 				details: undefined,

@@ -27,7 +27,7 @@ const mocks = vi.hoisted(() => {
 		status: "running",
 	};
 	const runs: Array<Record<string, unknown>> = [];
-	const run = vi.fn((_argv: string[], _options: unknown) => runSnapshot);
+	const run = vi.fn((_options: unknown) => runSnapshot);
 	const stop = vi.fn(async (_id: string) => undefined);
 	const shutdown = vi.fn(async () => undefined);
 	const managers: Array<{ onOutput: (run: any, chunk: any) => void }> = [];
@@ -86,7 +86,7 @@ async function setupAgent(...extensionFactories: Array<(pi: ExtensionAPI) => voi
 		extensionFactories: [piTinyMonitor, ...extensionFactories],
 	});
 	await resourceLoader.reload();
-	const model = getModel("anthropic", "claude-sonnet-4-5")!;
+	const model = getModel("anthropic", "claude-sonnet-5-5")!;
 	const modelRuntime = await ModelRuntime.create({
 		credentials: new InMemoryCredentialStore(),
 		modelsStore: new InMemoryModelsStore(),
@@ -172,14 +172,23 @@ describe("monitor extension", () => {
 		expect(mocks.stop).toHaveBeenCalledWith("run-1");
 	});
 
-	it("starts monitors in the session cwd", async () => {
+	it("starts monitors with the current cwd, session, model and thinking level", async () => {
 		const { tools } = await setup();
 		const result = await tools.monitor.execute("call-1", { command: "printf hello" }, undefined, undefined, {
 			cwd: "/tmp/parent",
 			isProjectTrusted: () => true,
+			sessionManager: { getSessionId: () => "id", getSessionFile: () => "/tmp/s.jsonl" },
+			model: { provider: "openai-codex", id: "gpt-6.3-astra" },
+			thinkingLevel: "high",
 		} as never);
 		expect(mocks.run).toHaveBeenCalledOnce();
-		expect(mocks.run.mock.calls[0][1]).toMatchObject({ command: "printf hello", cwd: "/tmp/parent" });
+		expect(mocks.run.mock.calls[0][0]).toMatchObject({
+			command: "printf hello", cwd: "/tmp/parent",
+			env: {
+				PI_SESSION_ID: "id", PI_SESSION_FILE: "/tmp/s.jsonl",
+				PI_PROVIDER: "openai-codex", PI_MODEL: "gpt-6.3-astra", PI_REASONING_LEVEL: "high",
+			},
+		});
 		expect(result.content[0].text).toContain("Started run-1.");
 	});
 

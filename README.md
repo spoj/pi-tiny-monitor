@@ -7,6 +7,8 @@ A Pi package for session-owned background commands.
 - `monitor({ command })` runs the command in the current Pi cwd with Pi's configured shell, trusted project settings, and shell command prefix. It returns immediately with a run ID.
 - `monitor_stop({ id })` stops a run and its process tree. Pending output is flushed, but an explicit stop does not send an exit wake-up.
 
+Commands receive the current `PI_SESSION_ID`, `PI_SESSION_FILE` (when saved), `PI_PROVIDER`, `PI_MODEL` and `PI_REASONING_LEVEL`, just like Pi's bash tool. On Windows, Git Bash uses Pi's environment transport for long and multiline commands; legacy WSL uses stdin.
+
 `/monitors` lists running monitors with their age and command, and `/monitors stop` picks one to stop.
 
 Only the model can call these tools; Pi's codemode scripts cannot, because updates arrive as later messages rather than in the tool result. Print and JSON modes (`pi -p`, `--mode json`) don't get the tools at all: Pi exits once the agent finishes, which would stop monitors before they report.
@@ -31,6 +33,8 @@ At most eight monitors may be active in one session. Session shutdown, reload, a
 Compaction can summarize away the calls that started monitors, so after each compaction one message lists the monitors still running with their IDs, logs, and commands. During a run it arrives as steering; an idle session gets it appended without waking.
 
 ## Install
+
+Requires Pi 1.8 or newer.
 
 ```bash
 pi install git:github.com/spoj/pi-tiny-monitor

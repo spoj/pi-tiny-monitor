@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
-import { getShellConfig } from "@earendil-works/pi-coding-agent";
+import { getShellConfig, SHELL_COMMAND_ENV_VAR } from "@earendil-works/pi-coding-agent";
+import { shellCommand } from "../src/index.ts";
 import { MonitorManager, type RunSnapshot } from "../src/manager.ts";
 
 type CapturedOutput = {
@@ -47,7 +48,7 @@ function start(harness: Harness, source: string, stdin?: string): RunSnapshot {
 	// A script file keeps large sources off the command line, which Windows caps at 32,767 characters.
 	const script = join(harness.directory, `script-${scripts++}.cjs`);
 	writeFileSync(script, source);
-	return harness.manager.run([process.execPath, script], { command: script, cwd: harness.directory, ...(stdin === undefined ? {} : { stdin }) });
+	return harness.manager.run({ argv: [process.execPath, script], command: script, cwd: harness.directory, stdin });
 }
 
 function outputsFor(outputs: CapturedOutput[], id: string): CapturedOutput[] {
@@ -265,7 +266,7 @@ describe("monitor runs", () => {
 
 	it("rejects a command that cannot start", async () => {
 		const harness = createHarness();
-		expect(() => harness.manager.run([join(harness.directory, "missing-shell")], { command: "missing-shell", cwd: harness.directory }))
+		expect(() => harness.manager.run({ argv: [join(harness.directory, "missing-shell")], command: "missing-shell", cwd: harness.directory }))
 			.toThrow("Could not start");
 		await new Promise((resolve) => setTimeout(resolve, 50));
 		expect(harness.manager.list()).toEqual([]);
@@ -296,7 +297,7 @@ describe("monitor runs", () => {
 		// On Windows, the background job's fork execs sh, another MSYS program, so sh's Windows parent exits at once and taskkill /t cannot reach it.
 		const shell = getShellConfig();
 		const command = `sh -c '"${process.execPath.replaceAll("\\", "/")}" "${parent.replaceAll("\\", "/")}"' & wait`;
-		harness.manager.run([shell.shell, ...shell.args, command], { command, cwd: harness.directory });
+		harness.manager.run({ ...shellCommand(shell, command), command, cwd: harness.directory });
 		await waitFor(() => existsSync(childReady));
 
 		await harness.manager.shutdown();
@@ -323,7 +324,7 @@ describe("monitor runs", () => {
 		writeFileSync(hostScript, [
 			`import { MonitorManager } from ${JSON.stringify(managerUrl)};`,
 			"const manager = new MonitorManager({ onUpdate: () => {}, onOutput: () => {} });",
-			`manager.run(${JSON.stringify([shell.shell, ...shell.args, command])}, { command: 'work', cwd: ${JSON.stringify(harness.directory)} });`,
+			`manager.run(${JSON.stringify({ ...shellCommand(shell, command), command, cwd: harness.directory })});`,
 			"setInterval(() => {}, 1000);",
 		].join("\n"));
 		const host = spawn(process.execPath, [hostScript], { stdio: "ignore" });
@@ -332,6 +333,24 @@ describe("monitor runs", () => {
 		host.kill("SIGKILL");
 		await expectNoFile(leaked);
 	}, 10_000);
+
+	it("passes a long multiline command through the shell environment, not argv", async () => {
+		const harness = createHarness();
+		const command = `printf 'α終'\n# ${"x".repeat(10_000)}\nprintf done`;
+		const args = ["-e", `process.stdout.write(JSON.stringify([process.argv.slice(1), process.env.${SHELL_COMMAND_ENV_VAR}, process.env.PI_MODEL, process.env.PI_SESSION_FILE]))`];
+		const invocation = shellCommand({ shell: process.execPath, args, commandTransport: "env" }, command, {
+			PI_MODEL: "selected-model", PI_SESSION_FILE: undefined,
+		});
+		const started = harness.manager.run({ ...invocation, command, cwd: harness.directory });
+		const result = await finish(harness, started.id);
+		expect(JSON.parse(readFileSync(result.logPath, "utf8"))).toEqual([[], command, "selected-model", null]);
+	});
+
+	it("keeps the command out of argv for stdin shells", () => {
+		expect(shellCommand({ shell: "bash", args: ["-s"], commandTransport: "stdin" }, "pwd"))
+			.toMatchObject({ argv: ["bash", "-s"], stdin: "pwd" });
+		expect(shellCommand({ shell: "bash", args: ["-c"] }, "pwd").argv).toEqual(["bash", "-c", "pwd"]);
+	});
 
 	it("passes stdin and closes the stream", async () => {
 		const harness = createHarness();

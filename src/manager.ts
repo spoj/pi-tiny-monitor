@@ -46,7 +46,8 @@ export class MonitorManager {
 		return Array.from(this.runs.values(), (run) => this.snapshot(run));
 	}
 
-	run(argv: string[], options: { command: string; cwd: string; stdin?: string }): RunSnapshot {
+	run(options: { argv: string[]; command: string; cwd: string; stdin?: string; env?: NodeJS.ProcessEnv }): RunSnapshot {
+		const { argv } = options;
 		if (this.runs.size >= 8) {
 			throw new Error("Maximum of 8 monitors already running");
 		}
@@ -57,7 +58,7 @@ export class MonitorManager {
 		try {
 			child = spawn(argv[0], argv.slice(1), {
 				cwd: options.cwd,
-				env: { ...process.env, [RUN_VARIABLE]: id },
+				env: { ...process.env, ...options.env, [RUN_VARIABLE]: id },
 				stdio: [options.stdin === undefined ? "ignore" : "pipe", log, log],
 				detached: process.platform !== "win32",
 				windowsHide: true,
