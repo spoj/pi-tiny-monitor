@@ -157,6 +157,29 @@ describe("LiveOutput", () => {
 		expect(live.finish()).toEqual({ text: "done", startsWithContinuation: false, endsWithPartialLine: true });
 	});
 
+	it.each([
+		["DCS", "\x1bP", "\u0090"],
+		["SOS", "\x1bX", "\u0098"],
+		["PM", "\x1b^", "\u009e"],
+		["APC", "\x1b_", "\u009f"],
+	])("hides %s payloads until a split or C1 string terminator", (_name, start, c1) => {
+		const { live, chunks } = output();
+
+		live.append(Buffer.from(`${start}hidden\x07still hidden\x1b`));
+		vi.advanceTimersByTime(BATCH_MS);
+		expect(chunks).toEqual([]);
+
+		live.append(Buffer.from(`\\before${c1}${"\n".repeat(501)}\u009cafter\n`));
+		expect(live.finish()?.text).toBe("beforeafter\n");
+	});
+
+	it("does not mistake a character set designator ending in P for DCS", () => {
+		const { live } = output();
+		live.append(Buffer.from("before\x1b$("));
+		live.append(Buffer.from("Pafter"));
+		expect(live.finish()?.text).toBe("beforeafter");
+	});
+
 	it("lets a C1 OSC interrupt an incomplete CSI", () => {
 		const { live } = output();
 

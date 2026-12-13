@@ -7,7 +7,10 @@ export type LiveChunk = {
 	suppressed?: boolean;
 };
 
-type SanitizerState = "text" | "escape" | "csi" | "osc" | "oscEscape";
+type SanitizerState = "text" | "escape" | "intermediate" | "csi" | "osc" | "string";
+
+// DCS, SOS, PM and APC end only at ST. Unlike OSC, they don't end at BEL.
+const ST_ONLY_STRINGS = new Set([0x90, 0x98, 0x9e, 0x9f]);
 
 const BATCH_MS = 2_000;
 const RAW_BATCH_LIMIT = 50 * 1024;
@@ -18,6 +21,7 @@ export class LiveOutput {
 	private readonly decoder = new StringDecoder("utf8");
 	private readonly emit: (chunk: LiveChunk) => void;
 	private sanitizerState: SanitizerState = "text";
+	private stringEscape = false;
 	private pending = "";
 	private pendingStartsWithContinuation = false;
 	private streamEndsWithPartialLine = false;
@@ -100,36 +104,24 @@ export class LiveOutput {
 		let visible = "";
 		for (const character of text) {
 			const code = character.codePointAt(0)!;
-			switch (this.sanitizerState) {
-				case "text":
-					if (code === 0x1b) this.sanitizerState = "escape";
-					else if (code === 0x9b) this.sanitizerState = "csi";
-					else if (code === 0x9d) this.sanitizerState = "osc";
-					else if (code === 0x9c) continue;
-					else if (code === 0x09 || code === 0x0a || (code >= 0x20 && code !== 0x7f && !(code >= 0x80 && code <= 0x9f))) visible += character;
-					break;
-				case "escape":
-					if (code === 0x1b) continue;
-					if (code === 0x5b || code === 0x9b) this.sanitizerState = "csi";
-					else if (code === 0x5d || code === 0x9d) this.sanitizerState = "osc";
-					else if (code >= 0x20 && code <= 0x2f) continue;
-					else this.sanitizerState = "text";
-					break;
-				case "csi":
-					if (code === 0x1b) this.sanitizerState = "escape";
-					else if (code === 0x9b) this.sanitizerState = "csi";
-					else if (code === 0x9d) this.sanitizerState = "osc";
-					else if (code >= 0x40 && code <= 0x7e) this.sanitizerState = "text";
-					break;
-				case "osc":
-					if (code === 0x07 || code === 0x9c) this.sanitizerState = "text";
-					else if (code === 0x1b) this.sanitizerState = "oscEscape";
-					break;
-				case "oscEscape":
-					if (code === 0x07 || code === 0x5c || code === 0x9c) this.sanitizerState = "text";
-					else if (code !== 0x1b) this.sanitizerState = "osc";
-					break;
+			if (this.sanitizerState === "osc" || this.sanitizerState === "string") {
+				const st = code === 0x9c || (this.stringEscape && code === 0x5c);
+				if (st || (this.sanitizerState === "osc" && code === 0x07)) this.sanitizerState = "text";
+				this.stringEscape = code === 0x1b;
+				continue;
 			}
+
+			// ESC @ through ESC _ encode C1 controls only without intervening bytes.
+			const c1 = this.sanitizerState === "escape" && code >= 0x40 && code <= 0x5f ? code + 0x40 : code;
+			if (code === 0x1b) this.sanitizerState = "escape";
+			else if (c1 === 0x9b) this.sanitizerState = "csi";
+			else if (c1 === 0x9d) this.sanitizerState = "osc";
+			else if (ST_ONLY_STRINGS.has(c1)) this.sanitizerState = "string";
+			else if (this.sanitizerState === "escape" || this.sanitizerState === "intermediate") {
+				this.sanitizerState = code >= 0x20 && code <= 0x2f ? "intermediate" : "text";
+			} else if (this.sanitizerState === "csi") {
+				if (code >= 0x40 && code <= 0x7e) this.sanitizerState = "text";
+			} else if (code === 0x09 || code === 0x0a || (code >= 0x20 && code !== 0x7f && !(code >= 0x80 && code <= 0x9f))) visible += character;
 		}
 		return visible;
 	}
