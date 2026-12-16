@@ -6,6 +6,8 @@ import { join } from "node:path";
 import { RUN_VARIABLE, stopProcessTree, watchProcess } from "./process.mjs";
 import { LiveOutput, type LiveChunk } from "./live-output.ts";
 
+const MAX_MONITORS = 128;
+
 export type RunStatus = "running" | "completed" | "failed" | "stopped";
 
 export type RunSnapshot = {
@@ -49,10 +51,10 @@ export class MonitorManager {
 	run(options: { argv: string[]; command: string; cwd: string; stdin?: string; env?: NodeJS.ProcessEnv }): RunSnapshot {
 		if (this.shuttingDown) throw new Error("Monitor session has shut down");
 		const { argv } = options;
-		if (this.runs.size >= 8) {
-			throw new Error("Maximum of 8 monitors already running");
+		if (this.runs.size >= MAX_MONITORS) {
+			throw new Error(`Maximum of ${MAX_MONITORS} monitors already running`);
 		}
-		const id = `run-${randomBytes(3).toString("hex")}`;
+		const id = `run-${randomBytes(5).toString("hex")}`;
 		const logPath = join(tmpdir(), `pi-${id}.log`);
 		const log = openSync(logPath, "wx", 0o600);
 		let child: ChildProcess;

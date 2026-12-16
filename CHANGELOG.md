@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.2.3]
+
+- Allow 128 active monitors per session instead of eight. Use longer run IDs to reduce log name collisions.
+
 ## [0.2.2]
 
 - Include Pi-managed binaries on the shell PATH. Reject late calls after session shutdown and share cleanup across simultaneous stops.

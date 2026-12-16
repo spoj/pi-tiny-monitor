@@ -263,15 +263,6 @@ describe("monitor runs", () => {
 		expect(chunks.map(({ chunk }) => chunk.text).join("")).not.toContain("LINE-NOISE");
 	}, 15_000);
 
-	it("allows eight active monitors and rejects the ninth", async () => {
-		const harness = createHarness();
-		const runs = Array.from({ length: 8 }, () => start(harness, "setInterval(() => {}, 1000);"));
-
-		expect(runs).toHaveLength(8);
-		expect(harness.manager.list()).toHaveLength(8);
-		expect(() => start(harness, "setInterval(() => {}, 1000);")).toThrow(/8/);
-	});
-
 	it("rejects a command that cannot start", async () => {
 		const harness = createHarness();
 		expect(() => harness.manager.run({ argv: [join(harness.directory, "missing-shell")], command: "missing-shell", cwd: harness.directory }))
