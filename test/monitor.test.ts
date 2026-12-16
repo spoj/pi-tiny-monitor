@@ -193,7 +193,8 @@ describe("monitor runs", () => {
 		await waitFor(() => existsSync(ready));
 		await new Promise((resolve) => setImmediate(resolve));
 
-		await harness.manager.stop(started.id);
+		// Both callers wait for the same cleanup, including the last output flush.
+		await Promise.all([harness.manager.stop(started.id), harness.manager.stop(started.id)]);
 		const chunks = outputsFor(harness.outputs, started.id);
 		expect(harness.manager.list()).toEqual([]);
 		expect(chunks).toHaveLength(1);
@@ -205,6 +206,13 @@ describe("monitor runs", () => {
 		expect(chunks[0].chunk.streamEnded).not.toBe(true);
 		await expect(harness.manager.stop(started.id)).rejects.toThrow("not running");
 		await expect(harness.manager.stop("run-unknown")).rejects.toThrow("not running");
+	});
+
+	it("rejects late calls from a session that has shut down", async () => {
+		const harness = createHarness();
+		await harness.manager.shutdown();
+		expect(() => start(harness, "")).toThrow(/shut down/);
+		expect(harness.manager.list()).toEqual([]);
 	});
 
 	it("stays silent while shutting down", async () => {

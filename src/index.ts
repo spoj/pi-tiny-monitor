@@ -1,6 +1,8 @@
+import { delimiter, join } from "node:path";
 import type { TextContent } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import {
+	getAgentDir,
 	getShellConfig,
 	SHELL_COMMAND_ENV_VAR,
 	SettingsManager,
@@ -60,16 +62,19 @@ function registerTools(pi: ExtensionAPI, manager: MonitorManager): void {
 		// Updates arrive as later messages, not in the result, so codemode scripts cannot use monitors.
 		exposure: "model-only",
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-			// Use Pi's effective profile, trust decisions and runtime overrides. Its getter expands ~.
-			const settings = SettingsManager.inMemory(pi.getSettings());
-			const shell = getShellConfig(settings.getShellPath());
-			const prefix = settings.getShellCommandPrefix();
+			const { shellPath, shellCommandPrefix: prefix } = pi.getSettings();
+			const shell = getShellConfig(shellPath && SettingsManager.inMemory({ shellPath }).getShellPath());
+			// Match Pi's bash PATH without importing its private getShellEnv or duplicating Path on Windows.
+			const bin = join(getAgentDir(), "bin");
+			const pathKey = Object.keys(process.env).find((key) => key.toLowerCase() === "path") ?? "PATH";
+			const path = process.env[pathKey] ?? "";
 			const command = prefix ? `${prefix}\n${params.command}` : params.command;
 			// Resolve these per invocation, just like Pi's bash tool, not from an outer Pi's environment.
 			const run = manager.run({
 				command: params.command,
 				cwd: ctx.cwd,
 				...shellCommand(shell, command, {
+					[pathKey]: path.split(delimiter).includes(bin) ? path : [bin, path].filter(Boolean).join(delimiter),
 					PI_SESSION_ID: ctx.sessionManager.getSessionId(),
 					PI_SESSION_FILE: ctx.sessionManager.getSessionFile(),
 					PI_PROVIDER: ctx.model?.provider,

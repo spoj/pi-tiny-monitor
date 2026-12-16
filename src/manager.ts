@@ -47,6 +47,7 @@ export class MonitorManager {
 	}
 
 	run(options: { argv: string[]; command: string; cwd: string; stdin?: string; env?: NodeJS.ProcessEnv }): RunSnapshot {
+		if (this.shuttingDown) throw new Error("Monitor session has shut down");
 		const { argv } = options;
 		if (this.runs.size >= 8) {
 			throw new Error("Maximum of 8 monitors already running");
@@ -114,7 +115,7 @@ export class MonitorManager {
 
 	async stop(id: string): Promise<void> {
 		const run = this.runs.get(id);
-		if (!run || run.finishing) throw new Error(`${id} is not running`);
+		if (!run) throw new Error(`${id} is not running`);
 		await this.finish(run, "stopped");
 	}
 

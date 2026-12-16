@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.2.2]
+
+- Include Pi-managed binaries on the shell PATH. Reject late calls after session shutdown and share cleanup across simultaneous stops.
+
 ## [0.2.1]
 
 - Run monitors with the active session's shell settings and overrides. Call both monitor tools directly, outside codemode.

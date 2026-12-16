@@ -1,6 +1,6 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
 	createAssistantMessageEventStream,
@@ -13,6 +13,7 @@ import { getModel } from "@earendil-works/pi-ai/compat";
 import {
 	createAgentSession,
 	DefaultResourceLoader,
+	getAgentDir,
 	ModelRuntime,
 	SessionManager,
 	SettingsManager,
@@ -203,6 +204,26 @@ describe("monitor extension", () => {
 			expect(mocks.run.mock.calls[0][0]).toMatchObject({ argv: [process.execPath, "-c", "prepare\nrun"] });
 		} finally {
 			create.mockRestore();
+		}
+	});
+
+	it("adds the managed bin only when missing, without changing the parent PATH", async () => {
+		const { tools } = await setup();
+		const bin = join(getAgentDir(), "bin");
+		const pathKey = Object.keys(process.env).find((key) => key.toLowerCase() === "path") ?? "PATH";
+		try {
+			for (const path of ["other", ["first", bin].join(delimiter)]) {
+				vi.stubEnv(pathKey, path);
+				await tools.monitor.execute("call", { command: "run" }, undefined, undefined, {
+					cwd: process.cwd(),
+					sessionManager: { getSessionId: () => "id", getSessionFile: () => undefined },
+				});
+				const expected = path === "other" ? [bin, path].join(delimiter) : path;
+				expect(mocks.run.mock.calls.at(-1)![0]).toMatchObject({ env: { [pathKey]: expected } });
+				expect(process.env[pathKey]).toBe(path);
+			}
+		} finally {
+			vi.unstubAllEnvs();
 		}
 	});
 
