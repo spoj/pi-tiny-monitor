@@ -4,7 +4,7 @@ A Pi package for session-owned background commands.
 
 ## Monitor tools
 
-- `monitor({ command })` runs the command in the current Pi cwd with Pi's configured shell, trusted project settings, and shell command prefix. It returns immediately with a run ID.
+- `monitor({ command })` runs the command in the current Pi cwd with the active Pi profile's shell and command prefix, including trusted project settings and runtime overrides. It returns immediately with a run ID.
 - `monitor_stop({ id })` stops a run and its process tree. Pending output is flushed, but an explicit stop does not send an exit wake-up.
 
 Commands receive the current `PI_SESSION_ID`, `PI_SESSION_FILE` (when saved), `PI_PROVIDER`, `PI_MODEL` and `PI_REASONING_LEVEL`, just like Pi's bash tool. On Windows, Git Bash uses Pi's environment transport for long and multiline commands; legacy WSL uses stdin.
@@ -49,6 +49,6 @@ pi -e ./src/index.ts
 ## Development
 
 ```bash
-npm install
+npm ci
 npm run check
 ```

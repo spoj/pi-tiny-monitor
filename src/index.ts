@@ -54,13 +54,14 @@ function registerTools(pi: ExtensionAPI, manager: MonitorManager): void {
 		description: "Runs a shell command in the background and returns at once. What the command prints arrives as later messages, followed by its exit status.",
 		promptSnippet: "Run a shell command in the background; its output arrives as later messages",
 		promptGuidelines: [
-			"Use monitor for long-running commands and anything you would otherwise poll. A monitor's messages arrive after your current tool calls finish, or start a new turn once you have ended yours, so end your turn to wait for them; a blocking call only delays them.",
+			"Call monitor and monitor_stop directly, not from codemode. Use monitor for long-running commands instead of polling. End your turn to wait; blocking calls delay updates.",
 		],
 		parameters: monitorTool,
 		// Updates arrive as later messages, not in the result, so codemode scripts cannot use monitors.
 		exposure: "model-only",
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-			const settings = SettingsManager.create(ctx.cwd, undefined, { projectTrusted: ctx.isProjectTrusted() });
+			// Use Pi's effective profile, trust decisions and runtime overrides. Its getter expands ~.
+			const settings = SettingsManager.inMemory(pi.getSettings());
 			const shell = getShellConfig(settings.getShellPath());
 			const prefix = settings.getShellCommandPrefix();
 			const command = prefix ? `${prefix}\n${params.command}` : params.command;
@@ -144,7 +145,10 @@ export default function piTinyMonitor(pi: ExtensionAPI): void {
 		pi.sendMessage({ customType: "pi-tiny-monitor", content: [{ type: "text", text }], display: true }, { deliverAs: "steer" });
 	});
 
-	pi.on("session_shutdown", () => manager?.shutdown());
+	pi.on("session_shutdown", () => {
+		pending = undefined;
+		return manager?.shutdown();
+	});
 
 	pi.registerCommand("monitors", {
 		description: "List running monitors; /monitors stop picks one to stop",

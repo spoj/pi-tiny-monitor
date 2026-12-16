@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.2.1]
+
+- Run monitors with the active session's shell settings and overrides. Call both monitor tools directly, outside codemode.
+- Clear queued output between sessions and strip terminal control strings from live output.
+
 ## [0.2.0]
 
 - Use Pi's shell transport on Windows so long and multiline Git Bash commands run intact. Requires Pi 1.8 or newer.

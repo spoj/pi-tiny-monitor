@@ -51,11 +51,10 @@ const cleanups: Array<() => Promise<void>> = [];
 
 async function setup(mode = "tui") {
 	const { default: piTinyMonitor } = await import("../src/index.ts");
-	const pi = { registerTool: vi.fn(), registerCommand: vi.fn(), on: vi.fn(), sendMessage: vi.fn() };
+	const pi = { registerTool: vi.fn(), registerCommand: vi.fn(), on: vi.fn(), sendMessage: vi.fn(), getSettings: vi.fn(() => ({})) };
 	const ctx = {
 		mode,
 		cwd: "/tmp/parent",
-		isProjectTrusted: () => true,
 		isIdle: vi.fn(() => true),
 		ui: { setStatus: vi.fn(), notify: vi.fn(), select: vi.fn(async (_title: string, items: string[]) => items[0]) },
 	};
@@ -176,7 +175,6 @@ describe("monitor extension", () => {
 		const { tools } = await setup();
 		const result = await tools.monitor.execute("call-1", { command: "printf hello" }, undefined, undefined, {
 			cwd: "/tmp/parent",
-			isProjectTrusted: () => true,
 			sessionManager: { getSessionId: () => "id", getSessionFile: () => "/tmp/s.jsonl" },
 			model: { provider: "openai-codex", id: "gpt-6.3-astra" },
 			thinkingLevel: "high",
@@ -190,6 +188,32 @@ describe("monitor extension", () => {
 			},
 		});
 		expect(result.content[0].text).toContain("Started run-1.");
+	});
+
+	it("uses effective shell settings, including runtime overrides, without rereading the project", async () => {
+		const { pi, tools } = await setup();
+		const create = vi.spyOn(SettingsManager, "create");
+		try {
+			pi.getSettings.mockReturnValue({ shellPath: process.execPath, shellCommandPrefix: "prepare" });
+			await tools.monitor.execute("call", { command: "run" }, undefined, undefined, {
+				cwd: process.cwd(),
+				sessionManager: { getSessionId: () => "id", getSessionFile: () => undefined },
+			});
+			expect(create).not.toHaveBeenCalled();
+			expect(mocks.run.mock.calls[0][0]).toMatchObject({ argv: [process.execPath, "-c", "prepare\nrun"] });
+		} finally {
+			create.mockRestore();
+		}
+	});
+
+	it("does not queue a new session's output behind the last session's steering", async () => {
+		const { pi, ctx, event, deliver } = await setup();
+		output("first");
+		await event("session_shutdown")({}, ctx);
+		await event("session_start")({}, ctx);
+		output("second");
+		expect(pi.sendMessage).toHaveBeenCalledTimes(2);
+		expect(deliver().content).toBe("[run-1]\nsecond");
 	});
 
 	it("stops monitors by ID", async () => {
