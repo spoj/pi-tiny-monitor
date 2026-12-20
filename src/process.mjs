@@ -49,9 +49,10 @@ export async function stopTree({ pid, id, shell }) {
 		// When Git Bash's forked child execs another MSYS program, as for npx's script, the new process's Windows parent exits at once,
 		// so taskkill /t cannot reach it. MSYS's /proc still lists it, with the run's environment and its Windows pid.
 		const scan = `for d in /proc/[0-9]*; do while IFS= read -r -d '' v; do [[ $v == ${RUN_VARIABLE}=${id} ]] && { read -r w < "$d/winpid"; echo "$w"; break; }; done < "$d/environ"; done 2>/dev/null`;
-		const found = await new Promise((resolve) => {
+		// Only probe with a known shell, never by executing a generic argv[0] again.
+		const found = shell ? await new Promise((resolve) => {
 			execFile(shell, ["-c", scan], { windowsHide: true }, (_error, stdout) => resolve(stdout.split(/\s+/).filter(Boolean)));
-		});
+		}) : [];
 		await new Promise((resolve) => {
 			execFile(
 				join(process.env.SystemRoot ?? "C:\\Windows", "System32", "taskkill.exe"),
@@ -84,7 +85,7 @@ export async function stopTree({ pid, id, shell }) {
 	}
 }
 
-export function watchProcess(child, id) {
+export function watchProcess(child, id, shell) {
 	if (!watchdog) {
 		watchdog = spawn(process.execPath, [fileURLToPath(new URL("./watchdog.mjs", import.meta.url))], {
 			stdio: ["pipe", "ignore", "ignore"],
@@ -99,12 +100,12 @@ export function watchProcess(child, id) {
 		watchdog.unref();
 	}
 	watching++;
-	watchdog.stdin.write(`${JSON.stringify({ pid: child.pid, id, shell: child.spawnfile })}\n`);
+	watchdog.stdin.write(`${JSON.stringify({ pid: child.pid, id, shell })}\n`);
 }
 
-export async function stopProcessTree(child, id) {
+export async function stopProcessTree(child, id, shell) {
 	child.stdin?.destroy();
-	await stopTree({ pid: child.pid, id, shell: child.spawnfile });
+	await stopTree({ pid: child.pid, id, shell });
 	const line = `${JSON.stringify({ pid: child.pid })}\n`;
 	watching--;
 	if (watching) watchdog.stdin.write(line);

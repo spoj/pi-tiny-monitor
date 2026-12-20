@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.3.0]
+
+- Let trusted extensions start session-owned monitors over `pi-tiny-monitor:run` with direct argv and a handle for stopping or awaiting exit.
+
 ## [0.2.3]
 
 - Allow 128 active monitors per session instead of eight. Use longer run IDs to reduce log name collisions.

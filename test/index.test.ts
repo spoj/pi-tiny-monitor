@@ -12,6 +12,7 @@ import {
 import { getModel } from "@earendil-works/pi-ai/compat";
 import {
 	createAgentSession,
+	createEventBus,
 	DefaultResourceLoader,
 	getAgentDir,
 	ModelRuntime,
@@ -52,7 +53,7 @@ const cleanups: Array<() => Promise<void>> = [];
 
 async function setup(mode = "tui") {
 	const { default: piTinyMonitor } = await import("../src/index.ts");
-	const pi = { registerTool: vi.fn(), registerCommand: vi.fn(), on: vi.fn(), sendMessage: vi.fn(), getSettings: vi.fn(() => ({})) };
+	const pi = { registerTool: vi.fn(), registerCommand: vi.fn(), on: vi.fn(), events: createEventBus(), sendMessage: vi.fn(), getSettings: vi.fn(() => ({})) };
 	const ctx = {
 		mode,
 		cwd: "/tmp/parent",

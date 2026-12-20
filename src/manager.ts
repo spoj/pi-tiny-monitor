@@ -20,8 +20,20 @@ export type RunSnapshot = {
 	signal?: NodeJS.Signals;
 };
 
+export type RunHandle = {
+	id: string;
+	stop(): Promise<void>;
+	done: Promise<RunSnapshot>;
+};
+
+export type RunOptions = { argv: string[]; command: string; cwd: string; env?: NodeJS.ProcessEnv };
+type SpawnOptions = RunOptions & { stdin?: string };
+
 type RunRecord = RunSnapshot & {
 	process: ChildProcess;
+	windowsShell?: string;
+	done: Promise<RunSnapshot>;
+	resolveDone: (snapshot: RunSnapshot) => void;
 	output: LiveOutput;
 	outputFile: number;
 	outputTimer: NodeJS.Timeout;
@@ -48,7 +60,23 @@ export class MonitorManager {
 		return Array.from(this.runs.values(), (run) => this.snapshot(run));
 	}
 
-	run(options: { argv: string[]; command: string; cwd: string; stdin?: string; env?: NodeJS.ProcessEnv }): RunSnapshot {
+	run(options: SpawnOptions): RunSnapshot {
+		// The model tool passes its resolved shell, which the watchdog can use to find MSYS descendants.
+		return this.snapshot(this.startRun(options, options.argv[0]));
+	}
+
+	start(options: RunOptions): RunHandle {
+		const run = this.startRun(options);
+		return {
+			id: run.id,
+			done: run.done,
+			stop: async () => {
+				if (this.runs.get(run.id) === run) await this.finish(run, "stopped");
+			},
+		};
+	}
+
+	private startRun(options: SpawnOptions, windowsShell?: string): RunRecord {
 		if (this.shuttingDown) throw new Error("Monitor session has shut down");
 		const { argv } = options;
 		if (this.runs.size >= MAX_MONITORS) {
@@ -57,8 +85,10 @@ export class MonitorManager {
 		const id = `run-${randomBytes(5).toString("hex")}`;
 		const logPath = join(tmpdir(), `pi-${id}.log`);
 		const log = openSync(logPath, "wx", 0o600);
+		let file: number | undefined;
 		let child: ChildProcess;
 		try {
+			file = openSync(logPath, "r");
 			child = spawn(argv[0], argv.slice(1), {
 				cwd: options.cwd,
 				env: { ...process.env, ...options.env, [RUN_VARIABLE]: id },
@@ -66,36 +96,39 @@ export class MonitorManager {
 				detached: process.platform !== "win32",
 				windowsHide: true,
 			});
-		} finally {
+			// A failed start leaves pid unset and still emits "error", which would crash Pi if unhandled.
+			child.on("error", () => {});
+			if (child.pid === undefined) throw new Error(`Could not start ${argv[0]}`);
+		} catch (error) {
+			if (file !== undefined) closeSync(file);
 			closeSync(log);
+			rmSync(logPath, { force: true });
+			throw error;
 		}
-		// A failed start leaves pid unset and still emits "error", which would crash Pi if unhandled.
-		child.on("error", () => {});
-		if (child.pid === undefined) {
-			rmSync(logPath);
-			throw new Error(`Could not start ${argv[0]}`);
-		}
-		watchProcess(child, id);
+		closeSync(log);
+		watchProcess(child, id, windowsShell);
 		if (options.stdin !== undefined) {
 			child.stdin!.on("error", () => {});
 			child.stdin!.end(options.stdin);
 		}
 
-		const file = openSync(logPath, "r");
+		const outputFile = file;
 		let offset = 0;
 		const readOutput = () => {
-			const end = fstatSync(file).size;
+			const end = fstatSync(outputFile).size;
 			if (end < offset) offset = 0;
 			const size = end - offset;
 			if (size === 0) return;
 			const buffer = Buffer.alloc(Math.min(size, 50 * 1024 + 1));
-			const length = readSync(file, buffer, 0, buffer.length, offset);
+			const length = readSync(outputFile, buffer, 0, buffer.length, offset);
 			offset += length;
 			run.output.append(buffer.subarray(0, length));
 		};
+		let resolveDone!: RunRecord["resolveDone"];
+		const done = new Promise<RunSnapshot>((resolve) => { resolveDone = resolve; });
 		const run: RunRecord = {
-			id, command: options.command, logPath, status: "running", startedAt: Date.now(), process: child,
-			outputFile: file, readOutput, outputTimer: setInterval(readOutput, 100),
+			id, command: options.command, logPath, status: "running", startedAt: Date.now(), process: child, windowsShell,
+			done, resolveDone, outputFile, readOutput, outputTimer: setInterval(readOutput, 100),
 			output: new LiveOutput((chunk) => {
 				if (chunk.suppressed) {
 					clearInterval(run.outputTimer);
@@ -108,11 +141,11 @@ export class MonitorManager {
 			if (run.finishing) return;
 			run.exitCode = code ?? undefined;
 			run.signal = signal ?? undefined;
-			void this.finish(run, code === 0 ? "completed" : "failed");
+			void this.finish(run, code === 0 ? "completed" : "failed").catch((error) => console.error(`Monitor ${id} cleanup failed:`, error));
 		});
 		this.runs.set(id, run);
 		this.options.onUpdate();
-		return this.snapshot(run);
+		return run;
 	}
 
 	async stop(id: string): Promise<void> {
@@ -130,18 +163,26 @@ export class MonitorManager {
 		if (run.finishing) return run.finishing;
 		clearInterval(run.outputTimer);
 		run.finishing = Promise.resolve().then(async () => {
-			await stopProcessTree(run.process, run.id);
-			run.readOutput?.();
-			const chunk = run.output.finish();
-			run.status = status;
-			this.runs.delete(run.id);
-			closeSync(run.outputFile);
-			if (!this.shuttingDown && (run.status !== "stopped" || chunk?.text)) {
-				this.options.onOutput(this.snapshot(run), {
-					text: "", startsWithContinuation: false, endsWithPartialLine: false, ...chunk, streamEnded: run.status !== "stopped",
-				});
+			try {
+				await stopProcessTree(run.process, run.id, run.windowsShell);
+				run.readOutput?.();
+			} finally {
+				let chunk: LiveChunk | undefined;
+				try {
+					chunk = run.output.finish();
+				} finally {
+					run.status = status;
+					this.runs.delete(run.id);
+					run.resolveDone(this.snapshot(run));
+					closeSync(run.outputFile);
+				}
+				if (!this.shuttingDown && (status !== "stopped" || chunk?.text)) {
+					this.options.onOutput(this.snapshot(run), {
+						text: "", startsWithContinuation: false, endsWithPartialLine: false, ...chunk, streamEnded: status !== "stopped",
+					});
+				}
+				this.options.onUpdate();
 			}
-			this.options.onUpdate();
 		});
 		return run.finishing;
 	}

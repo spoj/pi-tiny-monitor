@@ -9,10 +9,17 @@ import {
 	type ExtensionAPI,
 	type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
-import { MonitorManager, type RunSnapshot } from "./manager.ts";
+import { MonitorManager, type RunHandle, type RunOptions, type RunSnapshot } from "./manager.ts";
 import type { LiveChunk } from "./live-output.ts";
 
+export type { RunHandle, RunSnapshot } from "./manager.ts";
+export type MonitorRunRequest = RunOptions & {
+	onStart(handle: RunHandle): void;
+	onError(error: Error): void;
+};
+
 const STATUS_KEY = "pi-tiny-monitor";
+const RUN_EVENT = "pi-tiny-monitor:run";
 
 const monitorTool = Type.Object({
 	command: Type.String({ minLength: 1, description: "Shell command to run in the background" }),
@@ -102,8 +109,28 @@ function registerTools(pi: ExtensionAPI, manager: MonitorManager): void {
 	});
 }
 
+function handleRunRequest(manager: MonitorManager, data: unknown): void {
+	const request = data as Partial<MonitorRunRequest> | undefined;
+	if (typeof request?.onError !== "function") return;
+	let handle: RunHandle;
+	try {
+		const { argv, command, cwd, env } = request;
+		if (!Array.isArray(argv) || !argv[0] || !argv.every((arg) => typeof arg === "string") ||
+			typeof command !== "string" || typeof cwd !== "string" || !cwd || typeof request.onStart !== "function") {
+			throw new TypeError("Expected argv with an executable, a command label, cwd, and onStart");
+		}
+		handle = manager.start({ argv, command, cwd, env });
+	} catch (error) {
+		request.onError(error instanceof Error ? error : new Error(String(error)));
+		return;
+	}
+	// A caller's onStart exception is not a startup failure and must not invoke onError as well.
+	request.onStart(handle);
+}
+
 export default function piTinyMonitor(pi: ExtensionAPI): void {
 	let manager: MonitorManager | undefined;
+	let unsubscribeRun: (() => void) | undefined;
 	let pending: TextContent[] | undefined;
 
 	function notify(text: string): void {
@@ -135,7 +162,10 @@ export default function piTinyMonitor(pi: ExtensionAPI): void {
 		});
 		manager = current;
 		// Print and JSON modes exit once the agent finishes, which would stop monitors before they report.
-		if (ctx.mode !== "print" && ctx.mode !== "json") registerTools(pi, current);
+		if (ctx.mode !== "print" && ctx.mode !== "json") {
+			registerTools(pi, current);
+			unsubscribeRun = pi.events.on(RUN_EVENT, (data) => handleRunRequest(current, data));
+		}
 	});
 
 	// Compaction can summarize away the calls that started monitors, so restate the ones still running.
@@ -151,6 +181,8 @@ export default function piTinyMonitor(pi: ExtensionAPI): void {
 	});
 
 	pi.on("session_shutdown", () => {
+		unsubscribeRun?.();
+		unsubscribeRun = undefined;
 		pending = undefined;
 		return manager?.shutdown();
 	});
