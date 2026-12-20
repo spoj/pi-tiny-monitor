@@ -59,7 +59,9 @@ if (!replied) ctx.ui.notify("Monitor is unavailable in this session", "warning")
 
 The handle has an `id`, `stop(): Promise<void>`, and `done: Promise<RunSnapshot>`. `done` resolves after exit or cleanup, including explicit stop and session shutdown. The final snapshot includes `id`, `command`, `logPath`, `startedAt` (epoch milliseconds), and `status` (`"completed"`, `"failed"`, or `"stopped"`), plus `exitCode` or `signal` when known. `stop()` waits for the same cleanup as `monitor_stop` and is safe to call again or after completion.
 
-These runs use the same logs, sanitized steering updates, process cleanup, and session limits as the monitor tools. On Windows, direct argv runs use `taskkill /t` for tree cleanup without the shell-specific Git Bash probe.
+Pass an optional synchronous `onData(buffer)` to consume the raw combined stdout/stderr instead of sending live output to the agent. This bypasses the live-output sanitizer and flood limits: bound and sanitize anything you forward. Exit notifications still follow normal monitor rules. Session shutdown stops delivery and sets `sessionShutdown: true` on the final snapshot.
+
+These runs use the same logs, default sanitized steering updates, process cleanup, and session limits as the monitor tools. On Windows, direct argv runs use `taskkill /t` for tree cleanup without the shell-specific Git Bash probe.
 
 ## Install
 

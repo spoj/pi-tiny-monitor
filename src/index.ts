@@ -114,12 +114,13 @@ function handleRunRequest(manager: MonitorManager, data: unknown): void {
 	if (typeof request?.onError !== "function") return;
 	let handle: RunHandle;
 	try {
-		const { argv, command, cwd, env } = request;
+		const { argv, command, cwd, env, onData } = request;
 		if (!Array.isArray(argv) || !argv[0] || !argv.every((arg) => typeof arg === "string") ||
-			typeof command !== "string" || typeof cwd !== "string" || !cwd || typeof request.onStart !== "function") {
+			typeof command !== "string" || typeof cwd !== "string" || !cwd || typeof request.onStart !== "function" ||
+			(onData !== undefined && typeof onData !== "function")) {
 			throw new TypeError("Expected argv with an executable, a command label, cwd, and onStart");
 		}
-		handle = manager.start({ argv, command, cwd, env });
+		handle = manager.start({ argv, command, cwd, env, onData });
 	} catch (error) {
 		request.onError(error instanceof Error ? error : new Error(String(error)));
 		return;

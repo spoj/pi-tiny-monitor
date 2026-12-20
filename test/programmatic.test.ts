@@ -91,6 +91,22 @@ it("returns startup errors synchronously and reports a subprocess exit failure t
 	expect(text()).toContain("status: failed · exit code: 23");
 });
 
+it("can hand raw chunks to an extension without flooding the agent or losing later output", async () => {
+	const { start, request, text } = setup();
+	await start();
+	const chunks: Buffer[] = [];
+	const { onStart } = request({
+		argv: [process.execPath, "-e", "process.stdout.write('a'.repeat(120000)+'end')"],
+		onData: data => chunks.push(data),
+	});
+	await onStart.mock.calls[0][0].done;
+	const output = Buffer.concat(chunks).toString();
+	expect(output.length).toBe(120003);
+	expect(output.endsWith("end")).toBe(true);
+	expect(text()).toContain("status: completed");
+	expect(text()).not.toContain("aaaa");
+});
+
 it("shares stop and ownership with the existing model tool", async () => {
 	const { pi, start, request, text } = setup();
 	await start();
@@ -122,7 +138,7 @@ it("listens only during supported sessions and removes the old listener before r
 	const reloading = shutdown("reload");
 	expectNoListener();
 	await reloading;
-	await expect(first.done).resolves.toMatchObject({ id: first.id, status: "stopped" });
+	await expect(first.done).resolves.toMatchObject({ id: first.id, status: "stopped", sessionShutdown: true });
 	await first.stop();
 	await start("tui", "reload");
 	const { onStart, onError } = request();

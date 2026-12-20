@@ -18,6 +18,7 @@ export type RunSnapshot = {
 	startedAt: number;
 	exitCode?: number;
 	signal?: NodeJS.Signals;
+	sessionShutdown?: true;
 };
 
 export type RunHandle = {
@@ -26,7 +27,10 @@ export type RunHandle = {
 	done: Promise<RunSnapshot>;
 };
 
-export type RunOptions = { argv: string[]; command: string; cwd: string; env?: NodeJS.ProcessEnv };
+export type RunOptions = {
+	argv: string[]; command: string; cwd: string; env?: NodeJS.ProcessEnv;
+	onData?: (data: Buffer) => void;
+};
 type SpawnOptions = RunOptions & { stdin?: string };
 
 type RunRecord = RunSnapshot & {
@@ -119,10 +123,18 @@ export class MonitorManager {
 			if (end < offset) offset = 0;
 			const size = end - offset;
 			if (size === 0) return;
-			const buffer = Buffer.alloc(Math.min(size, 50 * 1024 + 1));
-			const length = readSync(outputFile, buffer, 0, buffer.length, offset);
-			offset += length;
-			run.output.append(buffer.subarray(0, length));
+			do {
+				const buffer = Buffer.alloc(Math.min(end - offset, 50 * 1024 + 1));
+				const length = readSync(outputFile, buffer, 0, buffer.length, offset);
+				if (!length) break;
+				offset += length;
+				const data = buffer.subarray(0, length);
+				if (!options.onData) return run.output.append(data);
+				if (!this.shuttingDown) {
+					try { options.onData(data); }
+					catch (error) { console.error(`Monitor ${id} output handler failed:`, error); }
+				}
+			} while (offset < end && run.finishing);
 		};
 		let resolveDone!: RunRecord["resolveDone"];
 		const done = new Promise<RunSnapshot>((resolve) => { resolveDone = resolve; });
@@ -173,7 +185,9 @@ export class MonitorManager {
 				} finally {
 					run.status = status;
 					this.runs.delete(run.id);
-					run.resolveDone(this.snapshot(run));
+					const final = this.snapshot(run);
+					if (this.shuttingDown) final.sessionShutdown = true;
+					run.resolveDone(final);
 					closeSync(run.outputFile);
 				}
 				if (!this.shuttingDown && (status !== "stopped" || chunk?.text)) {
