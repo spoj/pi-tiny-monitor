@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 const KILL_GRACE_MS = 1_000;
 const RUN_VARIABLE = "PI_TINY_MONITOR_RUN";
 let watchdog;
-let watching = 0;
+const watched = new Map();
 
 function processGone(target) {
 	try {
@@ -84,6 +84,27 @@ export async function stopTree({ pid, id, shell }) {
 	}
 }
 
+function ensureWatchdog() {
+	if (watchdog) return watchdog;
+	const child = spawn(process.execPath, [fileURLToPath(new URL("./watchdog.mjs", import.meta.url))], {
+		stdio: ["pipe", "ignore", "ignore"],
+		// On Windows, Node's job object ends attached children when Pi exits.
+		detached: true,
+		windowsHide: true,
+		// Pi's standalone Bun build runs Pi itself unless told to act as Bun; Node ignores this.
+		env: { ...process.env, BUN_BE_BUN: "1" },
+	});
+	const clear = () => { if (watchdog === child) watchdog = undefined; };
+	child.on("error", clear);
+	child.once("exit", clear);
+	child.stdin.on("error", () => {});
+	if (child.pid === undefined) return;
+	child.unref();
+	watchdog = child;
+	for (const run of watched.values()) child.stdin.write(`${JSON.stringify(run)}\n`);
+	return child;
+}
+
 /** @param {{ shell: string, args: string[], id: string, cwd: string, env?: NodeJS.ProcessEnv, stdin?: string, log: number }} options */
 export function spawnMonitoredShell({ shell, args, id, cwd, env, stdin, log }) {
 	const child = spawn(shell, args, {
@@ -97,22 +118,11 @@ export function spawnMonitoredShell({ shell, args, id, cwd, env, stdin, log }) {
 	child.on("error", () => {});
 	if (child.pid === undefined) throw new Error(`Could not start ${shell}`);
 
-	if (!watchdog) {
-		watchdog = spawn(process.execPath, [fileURLToPath(new URL("./watchdog.mjs", import.meta.url))], {
-			stdio: ["pipe", "ignore", "ignore"],
-			// On Windows, Node's job object ends attached children when Pi exits.
-			detached: true,
-			windowsHide: true,
-			// Pi's standalone Bun build runs Pi itself unless told to act as Bun; Node ignores this.
-			env: { ...process.env, BUN_BE_BUN: "1" },
-		});
-		watchdog.on("error", () => {});
-		watchdog.stdin.on("error", () => {});
-		watchdog.unref();
-	}
 	const run = { pid: child.pid, id, shell };
-	watching++;
-	watchdog.stdin.write(`${JSON.stringify(run)}\n`);
+	const existing = watchdog;
+	watched.set(run.pid, run);
+	if (existing) existing.stdin.write(`${JSON.stringify(run)}\n`);
+	else ensureWatchdog();
 	if (stdin !== undefined) {
 		child.stdin.on("error", () => {});
 		child.stdin.end(stdin);
@@ -123,11 +133,13 @@ export function spawnMonitoredShell({ shell, args, id, cwd, env, stdin, log }) {
 		async stop() {
 			child.stdin?.destroy();
 			await stopTree(run);
+			if (!watched.delete(run.pid)) return;
 			const line = `${JSON.stringify({ pid: run.pid })}\n`;
-			if (--watching) watchdog.stdin.write(line);
-			else {
-				watchdog.stdin.end(line);
+			if (watched.size) watchdog?.stdin.write(line);
+			else if (watchdog) {
+				const current = watchdog;
 				watchdog = undefined;
+				current.stdin.end(line);
 			}
 		},
 	};
