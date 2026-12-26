@@ -1,3 +1,4 @@
+import { closeSync, fstatSync, readSync } from "node:fs";
 import { StringDecoder } from "node:string_decoder";
 
 export type LiveChunk = {
@@ -13,7 +14,7 @@ type SanitizerState = "text" | "escape" | "intermediate" | "csi" | "osc" | "stri
 const ST_ONLY_STRINGS = new Set([0x90, 0x98, 0x9e, 0x9f]);
 
 const BATCH_MS = 2_000;
-export const LIVE_BATCH_BYTES = 50 * 1024;
+const LIVE_BATCH_BYTES = 50 * 1024;
 const NEWLINE_LIMIT = 500;
 const NEWLINE_WINDOW_MS = 10_000;
 
@@ -32,6 +33,31 @@ export class LiveOutput {
 
 	constructor(emit: (chunk: LiveChunk) => void) {
 		this.emit = emit;
+	}
+
+	// Own the reader until the caller drains the last bytes. Suppression
+	// stops polling without interrupting the child's separate log writer.
+	static follow(file: number, emit: (chunk: LiveChunk) => void): () => LiveChunk | undefined {
+		const output = new LiveOutput(emit);
+		let offset = 0;
+		const read = () => {
+			if (output.closed) return;
+			const end = fstatSync(file).size;
+			if (end < offset) offset = 0;
+			if (end === offset) return;
+			// A single excess byte is enough to detect a flood.
+			const buffer = Buffer.alloc(Math.min(end - offset, LIVE_BATCH_BYTES - output.rawBatchBytes + 1));
+			const length = readSync(file, buffer, 0, buffer.length, offset);
+			offset += length;
+			output.append(buffer.subarray(0, length));
+			if (output.closed) clearInterval(poll);
+		};
+		const poll = setInterval(read, 100);
+		return () => {
+			clearInterval(poll);
+			try { read(); return output.finish(); }
+			finally { closeSync(file); }
+		};
 	}
 
 	append(chunk: Buffer): void {

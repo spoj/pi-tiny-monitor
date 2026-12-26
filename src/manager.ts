@@ -1,13 +1,12 @@
 import { randomBytes } from "node:crypto";
-import { closeSync, fstatSync, openSync, readSync, rmSync } from "node:fs";
+import { closeSync, openSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SHELL_COMMAND_ENV_VAR, type getShellConfig } from "@earendil-works/pi-coding-agent";
 import { spawnMonitoredShell } from "./process.mjs";
-import { LIVE_BATCH_BYTES, LiveOutput, type LiveChunk } from "./live-output.ts";
+import { LiveOutput, type LiveChunk } from "./live-output.ts";
 
 const MAX_MONITORS = 128;
-const POLL_MS = 100;
 
 type RunInfo = Readonly<{ id: string; command: string; logPath: string; startedAt: number }>;
 type Exit = { code: number | null; signal: NodeJS.Signals | null };
@@ -65,54 +64,20 @@ export class MonitorManager {
 		}
 		closeSync(log);
 
-		const file = outputFile;
 		const info = { id, command, logPath, startedAt: Date.now() };
-		let offset = 0;
-		let suppressed = false;
-		const output = new LiveOutput((chunk) => {
-			if (chunk.suppressed) {
-				suppressed = true;
-				clearInterval(poll);
-			}
+		const drain = LiveOutput.follow(outputFile, (chunk) => {
 			if (!this.shuttingDown) this.options.onOutput(info, chunk);
 		});
-		const readOutput = () => {
-			if (suppressed) return;
-			const end = fstatSync(file).size;
-			if (end < offset) offset = 0;
-			if (end === offset) return;
-			// One byte past the limit suffices to detect overflow without reading the whole log.
-			const buffer = Buffer.alloc(Math.min(end - offset, LIVE_BATCH_BYTES + 1));
-			const length = readSync(file, buffer, 0, buffer.length, offset);
-			offset += length;
-			output.append(buffer.subarray(0, length));
-		};
-		const poll = setInterval(readOutput, POLL_MS);
 
 		let finishing: Promise<void> | undefined;
-		const finish = (exit?: Exit): Promise<void> => {
-			if (finishing) return finishing;
-			clearInterval(poll);
-			finishing = (async () => {
-				try {
-					await watched.stop();
-					readOutput();
-				} finally {
-					let chunk: LiveChunk | undefined;
-					try {
-						chunk = output.finish();
-					} finally {
-						this.runs.delete(id);
-						closeSync(file);
-					}
-					if (!this.shuttingDown && (exit || chunk?.text)) {
-						this.options.onOutput(info, chunk ?? { text: "", startsWithContinuation: false, endsWithPartialLine: false }, exit);
-					}
-					this.options.onCountChange(this.runs.size);
-				}
-			})();
-			return finishing;
-		};
+		const finish = (exit?: Exit) => finishing ??= watched.stop().finally(() => {
+			this.runs.delete(id);
+			const chunk = drain();
+			if (!this.shuttingDown && (exit || chunk?.text)) {
+				this.options.onOutput(info, chunk ?? { text: "", startsWithContinuation: false, endsWithPartialLine: false }, exit);
+			}
+			this.options.onCountChange(this.runs.size);
+		});
 		watched.child.once("exit", (code, signal) => {
 			if (finishing) return;
 			void finish({ code, signal }).catch((error) => console.error(`Monitor ${id} cleanup failed:`, error));
