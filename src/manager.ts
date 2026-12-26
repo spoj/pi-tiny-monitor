@@ -1,58 +1,32 @@
 import { randomBytes } from "node:crypto";
-import { spawn, type ChildProcess } from "node:child_process";
 import { closeSync, fstatSync, openSync, readSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { RUN_VARIABLE, stopProcessTree, watchProcess } from "./process.mjs";
-import { LiveOutput, type LiveChunk } from "./live-output.ts";
+import { SHELL_COMMAND_ENV_VAR, type getShellConfig } from "@earendil-works/pi-coding-agent";
+import { spawnMonitoredShell } from "./process.mjs";
+import { LIVE_BATCH_BYTES, LiveOutput, type LiveChunk } from "./live-output.ts";
 
 const MAX_MONITORS = 128;
+const POLL_MS = 100;
 
-export type RunStatus = "running" | "completed" | "failed" | "stopped";
+type RunInfo = Readonly<{ id: string; command: string; logPath: string; startedAt: number }>;
+type Exit = { code: number | null; signal: NodeJS.Signals | null };
 
-export type RunSnapshot = {
-	id: string;
+type ShellCommand = {
 	command: string;
-	logPath: string;
-	status: RunStatus;
-	startedAt: number;
-	exitCode?: number;
-	signal?: NodeJS.Signals;
-	sessionShutdown?: true;
-};
-
-export type RunHandle = {
-	id: string;
-	stop(): Promise<void>;
-	done: Promise<RunSnapshot>;
-};
-
-export type RunOptions = {
-	argv: string[]; command: string; cwd: string; env?: NodeJS.ProcessEnv;
-	onData?: (data: Buffer) => void;
-};
-type SpawnOptions = RunOptions & { stdin?: string };
-
-type RunRecord = RunSnapshot & {
-	process: ChildProcess;
-	windowsShell?: string;
-	done: Promise<RunSnapshot>;
-	resolveDone: (snapshot: RunSnapshot) => void;
-	output: LiveOutput;
-	outputFile: number;
-	outputTimer: NodeJS.Timeout;
-	readOutput?: () => void;
-	finishing?: Promise<void>;
+	cwd: string;
+	shell: ReturnType<typeof getShellConfig>;
+	prefix?: string;
+	env?: NodeJS.ProcessEnv;
 };
 
 type ManagerOptions = {
-	onUpdate: () => void;
-	onOutput: (run: RunSnapshot, chunk: LiveChunk & { streamEnded?: boolean }) => void;
+	onCountChange: (active: number) => void;
+	onOutput: (run: RunInfo, chunk: LiveChunk, exit?: Exit) => void;
 };
 
 export class MonitorManager {
-	// Running runs only; a run leaves when it finishes.
-	private readonly runs = new Map<string, RunRecord>();
+	private readonly runs = new Map<string, { info: RunInfo; stop: () => Promise<void> }>();
 	private readonly options: ManagerOptions;
 	private shuttingDown = false;
 
@@ -60,149 +34,102 @@ export class MonitorManager {
 		this.options = options;
 	}
 
-	list(): RunSnapshot[] {
-		return Array.from(this.runs.values(), (run) => this.snapshot(run));
+	list(): RunInfo[] {
+		return Array.from(this.runs.values(), ({ info }) => info);
 	}
 
-	run(options: SpawnOptions): RunSnapshot {
-		// The model tool passes its resolved shell, which the watchdog can use to find MSYS descendants.
-		return this.snapshot(this.startRun(options, options.argv[0]));
-	}
-
-	start(options: RunOptions): RunHandle {
-		const run = this.startRun(options);
-		return {
-			id: run.id,
-			done: run.done,
-			stop: async () => {
-				if (this.runs.get(run.id) === run) await this.finish(run, "stopped");
-			},
-		};
-	}
-
-	private startRun(options: SpawnOptions, windowsShell?: string): RunRecord {
+	run({ command, cwd, shell, prefix, env }: ShellCommand): RunInfo {
 		if (this.shuttingDown) throw new Error("Monitor session has shut down");
-		const { argv } = options;
-		if (this.runs.size >= MAX_MONITORS) {
-			throw new Error(`Maximum of ${MAX_MONITORS} monitors already running`);
-		}
+		if (this.runs.size >= MAX_MONITORS) throw new Error(`Maximum of ${MAX_MONITORS} monitors already running`);
+
+		const script = prefix ? `${prefix}\n${command}` : command;
+		const args = [...shell.args];
+		let stdin: string | undefined;
+		if (shell.commandTransport === "env") env = { ...env, [SHELL_COMMAND_ENV_VAR]: script };
+		else if (shell.commandTransport === "stdin") stdin = script;
+		else args.push(script);
+
 		const id = `run-${randomBytes(5).toString("hex")}`;
 		const logPath = join(tmpdir(), `pi-${id}.log`);
 		const log = openSync(logPath, "wx", 0o600);
-		let file: number | undefined;
-		let child: ChildProcess;
+		let outputFile: number | undefined;
+		let watched: ReturnType<typeof spawnMonitoredShell>;
 		try {
-			file = openSync(logPath, "r");
-			child = spawn(argv[0], argv.slice(1), {
-				cwd: options.cwd,
-				env: { ...process.env, ...options.env, [RUN_VARIABLE]: id },
-				stdio: [options.stdin === undefined ? "ignore" : "pipe", log, log],
-				detached: process.platform !== "win32",
-				windowsHide: true,
-			});
-			// A failed start leaves pid unset and still emits "error", which would crash Pi if unhandled.
-			child.on("error", () => {});
-			if (child.pid === undefined) throw new Error(`Could not start ${argv[0]}`);
+			outputFile = openSync(logPath, "r");
+			watched = spawnMonitoredShell({ shell: shell.shell, args, id, cwd, env, stdin, log });
 		} catch (error) {
-			if (file !== undefined) closeSync(file);
+			if (outputFile !== undefined) closeSync(outputFile);
 			closeSync(log);
 			rmSync(logPath, { force: true });
 			throw error;
 		}
 		closeSync(log);
-		watchProcess(child, id, windowsShell);
-		if (options.stdin !== undefined) {
-			child.stdin!.on("error", () => {});
-			child.stdin!.end(options.stdin);
-		}
 
-		const outputFile = file;
+		const file = outputFile;
+		const info = { id, command, logPath, startedAt: Date.now() };
 		let offset = 0;
-		const readOutput = () => {
-			const end = fstatSync(outputFile).size;
-			if (end < offset) offset = 0;
-			const size = end - offset;
-			if (size === 0) return;
-			do {
-				const buffer = Buffer.alloc(Math.min(end - offset, 50 * 1024 + 1));
-				const length = readSync(outputFile, buffer, 0, buffer.length, offset);
-				if (!length) break;
-				offset += length;
-				const data = buffer.subarray(0, length);
-				if (!options.onData) return run.output.append(data);
-				if (!this.shuttingDown) {
-					try { options.onData(data); }
-					catch (error) { console.error(`Monitor ${id} output handler failed:`, error); }
-				}
-			} while (offset < end && run.finishing);
-		};
-		let resolveDone!: RunRecord["resolveDone"];
-		const done = new Promise<RunSnapshot>((resolve) => { resolveDone = resolve; });
-		const run: RunRecord = {
-			id, command: options.command, logPath, status: "running", startedAt: Date.now(), process: child, windowsShell,
-			done, resolveDone, outputFile, readOutput, outputTimer: setInterval(readOutput, 100),
-			output: new LiveOutput((chunk) => {
-				if (chunk.suppressed) {
-					clearInterval(run.outputTimer);
-					run.readOutput = undefined;
-				}
-				if (!this.shuttingDown) this.options.onOutput(this.snapshot(run), chunk);
-			}),
-		};
-		child.once("exit", (code, signal) => {
-			if (run.finishing) return;
-			run.exitCode = code ?? undefined;
-			run.signal = signal ?? undefined;
-			void this.finish(run, code === 0 ? "completed" : "failed").catch((error) => console.error(`Monitor ${id} cleanup failed:`, error));
+		let suppressed = false;
+		const output = new LiveOutput((chunk) => {
+			if (chunk.suppressed) {
+				suppressed = true;
+				clearInterval(poll);
+			}
+			if (!this.shuttingDown) this.options.onOutput(info, chunk);
 		});
-		this.runs.set(id, run);
-		this.options.onUpdate();
-		return run;
+		const readOutput = () => {
+			if (suppressed) return;
+			const end = fstatSync(file).size;
+			if (end < offset) offset = 0;
+			if (end === offset) return;
+			// One byte past the limit suffices to detect overflow without reading the whole log.
+			const buffer = Buffer.alloc(Math.min(end - offset, LIVE_BATCH_BYTES + 1));
+			const length = readSync(file, buffer, 0, buffer.length, offset);
+			offset += length;
+			output.append(buffer.subarray(0, length));
+		};
+		const poll = setInterval(readOutput, POLL_MS);
+
+		let finishing: Promise<void> | undefined;
+		const finish = (exit?: Exit): Promise<void> => {
+			if (finishing) return finishing;
+			clearInterval(poll);
+			finishing = (async () => {
+				try {
+					await watched.stop();
+					readOutput();
+				} finally {
+					let chunk: LiveChunk | undefined;
+					try {
+						chunk = output.finish();
+					} finally {
+						this.runs.delete(id);
+						closeSync(file);
+					}
+					if (!this.shuttingDown && (exit || chunk?.text)) {
+						this.options.onOutput(info, chunk ?? { text: "", startsWithContinuation: false, endsWithPartialLine: false }, exit);
+					}
+					this.options.onCountChange(this.runs.size);
+				}
+			})();
+			return finishing;
+		};
+		watched.child.once("exit", (code, signal) => {
+			if (finishing) return;
+			void finish({ code, signal }).catch((error) => console.error(`Monitor ${id} cleanup failed:`, error));
+		});
+		this.runs.set(id, { info, stop: finish });
+		this.options.onCountChange(this.runs.size);
+		return info;
 	}
 
 	async stop(id: string): Promise<void> {
 		const run = this.runs.get(id);
 		if (!run) throw new Error(`${id} is not running`);
-		await this.finish(run, "stopped");
+		await run.stop();
 	}
 
 	async shutdown(): Promise<void> {
 		this.shuttingDown = true;
-		await Promise.all(Array.from(this.runs.values(), (run) => this.finish(run, "stopped")));
-	}
-
-	private finish(run: RunRecord, status: RunStatus): Promise<void> {
-		if (run.finishing) return run.finishing;
-		clearInterval(run.outputTimer);
-		run.finishing = Promise.resolve().then(async () => {
-			try {
-				await stopProcessTree(run.process, run.id, run.windowsShell);
-				run.readOutput?.();
-			} finally {
-				let chunk: LiveChunk | undefined;
-				try {
-					chunk = run.output.finish();
-				} finally {
-					run.status = status;
-					this.runs.delete(run.id);
-					const final = this.snapshot(run);
-					if (this.shuttingDown) final.sessionShutdown = true;
-					run.resolveDone(final);
-					closeSync(run.outputFile);
-				}
-				if (!this.shuttingDown && (status !== "stopped" || chunk?.text)) {
-					this.options.onOutput(this.snapshot(run), {
-						text: "", startsWithContinuation: false, endsWithPartialLine: false, ...chunk, streamEnded: status !== "stopped",
-					});
-				}
-				this.options.onUpdate();
-			}
-		});
-		return run.finishing;
-	}
-
-	private snapshot(run: RunRecord): RunSnapshot {
-		const { id, command, logPath, status, startedAt, exitCode, signal } = run;
-		return { id, command, logPath, status, startedAt, exitCode, signal };
+		await Promise.all(Array.from(this.runs.values(), (run) => run.stop()));
 	}
 }

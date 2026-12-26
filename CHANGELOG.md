@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased]
+
+- **Breaking:** Removed the `pi-tiny-monitor:run` extension event and its direct argv, raw output, and run-handle API. The `monitor` and `monitor_stop` tools and `/monitors` are unchanged.
+
 ## [0.3.0]
 
 - Let trusted extensions start session-owned monitors over `pi-tiny-monitor:run` with direct argv and a handle for stopping or awaiting exit.

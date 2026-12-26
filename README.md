@@ -32,36 +32,7 @@ At most 128 monitors may be active in one session. Session shutdown, reload, and
 
 Compaction can summarize away the calls that started monitors, so after each compaction one message lists the monitors still running with their IDs, logs, and commands. During a run it arrives as steering; an idle session gets it appended without waking.
 
-## Starting a monitor from another extension
-
-In a running TUI or RPC session, a trusted extension can emit `pi-tiny-monitor:run`:
-
-```ts
-let replied = false;
-pi.events.emit("pi-tiny-monitor:run", {
-  argv: [process.execPath, "-e", "console.log('hello')"],
-  command: "Example job",
-  cwd: ctx.cwd,
-  env: { JOB_MODE: "example" }, // Optional overrides to the inherited environment
-  onStart(handle) {
-    replied = true;
-    ctx.ui.notify(`Started ${handle.id}`, "info");
-  },
-  onError(error) {
-    replied = true;
-    ctx.ui.notify(error.message, "error");
-  },
-});
-if (!replied) ctx.ui.notify("Monitor is unavailable in this session", "warning");
-```
-
-`argv[0]` is the executable and the rest are literal arguments. `command` is a display label, never executed. This API does not use Pi's shell settings or inject its shell-tool environment. Use it from an active session (for example, in a command handler). Either `onStart(handle)` or `onError(error)` fires before `emit` returns, including if the executable cannot start. If the listener is absent (including print/JSON mode, before startup, or after shutdown), neither fires.
-
-The handle has an `id`, `stop(): Promise<void>`, and `done: Promise<RunSnapshot>`. `done` resolves after exit or cleanup, including explicit stop and session shutdown. The final snapshot includes `id`, `command`, `logPath`, `startedAt` (epoch milliseconds), and `status` (`"completed"`, `"failed"`, or `"stopped"`), plus `exitCode` or `signal` when known. `stop()` waits for the same cleanup as `monitor_stop` and is safe to call again or after completion.
-
-Pass an optional synchronous `onData(buffer)` to consume the raw combined stdout/stderr instead of sending live output to the agent. This bypasses the live-output sanitizer and flood limits: bound and sanitize anything you forward. Exit notifications still follow normal monitor rules. Session shutdown stops delivery and sets `sessionShutdown: true` on the final snapshot.
-
-These runs use the same logs, default sanitized steering updates, process cleanup, and session limits as the monitor tools. On Windows, direct argv runs use `taskkill /t` for tree cleanup without the shell-specific Git Bash probe.
+**Breaking change:** The former `pi-tiny-monitor:run` extension event and run-handle API are no longer available. See the [changelog](CHANGELOG.md).
 
 ## Install
 

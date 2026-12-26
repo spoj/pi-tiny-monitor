@@ -5,19 +5,10 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { getShellConfig, SHELL_COMMAND_ENV_VAR } from "@earendil-works/pi-coding-agent";
-import { shellCommand } from "../src/index.ts";
-import { MonitorManager, type RunSnapshot } from "../src/manager.ts";
+import { MonitorManager } from "../src/manager.ts";
 
-type CapturedOutput = {
-	run: RunSnapshot;
-	chunk: {
-		text: string;
-		startsWithContinuation: boolean;
-		endsWithPartialLine: boolean;
-		suppressed?: boolean;
-		streamEnded?: boolean;
-	};
-};
+type OutputArgs = Parameters<ConstructorParameters<typeof MonitorManager>[0]["onOutput"]>;
+type CapturedOutput = { run: OutputArgs[0]; chunk: OutputArgs[1]; exit: OutputArgs[2] };
 
 type Harness = {
 	directory: string;
@@ -34,8 +25,8 @@ function createHarness(): Harness {
 	const logs = new Set<string>();
 	const manager = new MonitorManager({
 		// The manager forgets finished runs, so note each log while its run is listed.
-		onUpdate: () => { for (const run of manager.list()) logs.add(run.logPath); },
-		onOutput: (run, chunk) => outputs.push({ run, chunk }),
+		onCountChange: () => { for (const run of manager.list()) logs.add(run.logPath); },
+		onOutput: (run, chunk, exit) => outputs.push({ run, chunk, exit }),
 	});
 	const harness = { directory, manager, outputs, logs };
 	harnesses.push(harness);
@@ -44,11 +35,14 @@ function createHarness(): Harness {
 
 let scripts = 0;
 
-function start(harness: Harness, source: string, stdin?: string): RunSnapshot {
-	// A script file keeps large sources off the command line, which Windows caps at 32,767 characters.
+function start(harness: Harness, source: string, stdin?: string) {
+	// Use Node as a test shell. Keep large sources off the command line, which Windows caps at 32,767 characters.
 	const script = join(harness.directory, `script-${scripts++}.cjs`);
 	writeFileSync(script, source);
-	return harness.manager.run({ argv: [process.execPath, script], command: script, cwd: harness.directory, stdin });
+	const shell = stdin === undefined
+		? { shell: process.execPath, args: [] }
+		: { shell: process.execPath, args: [script], commandTransport: "stdin" as const };
+	return harness.manager.run({ shell, command: stdin ?? script, cwd: harness.directory });
 }
 
 function outputsFor(outputs: CapturedOutput[], id: string): CapturedOutput[] {
@@ -63,10 +57,10 @@ async function waitFor(condition: () => boolean, timeout = 5_000): Promise<void>
 	}
 }
 
-async function finish(harness: Harness, id: string, timeout = 5_000): Promise<RunSnapshot> {
-	const ended = () => outputsFor(harness.outputs, id).find(({ chunk }) => chunk.streamEnded === true);
+async function finish(harness: Harness, id: string, timeout = 5_000): Promise<CapturedOutput> {
+	const ended = () => outputsFor(harness.outputs, id).find(({ exit }) => exit !== undefined);
 	await waitFor(() => ended() !== undefined, timeout);
-	return ended()!.run;
+	return ended()!;
 }
 
 async function expectNoFile(path: string, duration = 2_200): Promise<void> {
@@ -91,15 +85,15 @@ describe("monitor runs", () => {
 		const harness = createHarness();
 		const stdout = `stdout-start\n${"s".repeat(20 * 1024)}stdout-tail\n`;
 		const stderr = `stderr-start\n${"e".repeat(10 * 1024)}stderr-tail`;
-		const started = await start(harness, `process.stdout.write(${JSON.stringify(stdout)}); process.stderr.write(${JSON.stringify(stderr)});`);
-		expect(started).toMatchObject({ status: "running" });
+		const started = start(harness, `process.stdout.write(${JSON.stringify(stdout)}); process.stderr.write(${JSON.stringify(stderr)});`);
+		expect(harness.manager.list()).toContainEqual(started);
 		const result = await finish(harness, started.id);
 		const chunks = outputsFor(harness.outputs, started.id);
 
-		expect(result).toMatchObject({ status: "completed", exitCode: 0 });
-		expect(readFileSync(result.logPath)).toEqual(Buffer.from(stdout + stderr));
+		expect(result.exit).toEqual({ code: 0, signal: null });
+		expect(readFileSync(result.run.logPath)).toEqual(Buffer.from(stdout + stderr));
 		expect(chunks.map(({ chunk }) => chunk.text).join("")).toBe(stdout + stderr);
-		expect(chunks.at(-1)!.run).toMatchObject({ status: "completed", exitCode: 0 });
+		expect(chunks.at(-1)).toBe(result);
 	});
 
 	it.skipIf(process.platform === "win32")("keeps reading a log truncated under it", async () => {
@@ -114,7 +108,7 @@ describe("monitor runs", () => {
 
 	it("wakes a silent natural exit with a final status chunk", async () => {
 		const harness = createHarness();
-		const started = await start(harness, "process.exit(0);");
+		const started = start(harness, "process.exit(0);");
 		await finish(harness, started.id);
 		const chunks = outputsFor(harness.outputs, started.id);
 
@@ -123,26 +117,21 @@ describe("monitor runs", () => {
 			text: "",
 			startsWithContinuation: false,
 			endsWithPartialLine: false,
-			streamEnded: true,
 		});
-		expect(chunks[0].run).toMatchObject({ id: started.id, status: "completed", exitCode: 0 });
+		expect(chunks[0].exit).toEqual({ code: 0, signal: null });
 	});
 
 	it.skipIf(process.platform === "win32")("reports a signal in the final status", async () => {
 		const harness = createHarness();
-		const started = await start(harness, "process.kill(process.pid, 'SIGTERM');");
+		const started = start(harness, "process.kill(process.pid, 'SIGTERM');");
 		const result = await finish(harness, started.id);
-		const chunks = outputsFor(harness.outputs, started.id);
-
-		expect(result).toMatchObject({ status: "failed", signal: "SIGTERM" });
-		expect(result.exitCode).toBeUndefined();
-		expect(chunks).toHaveLength(1);
-		expect(chunks[0].run).toMatchObject({ status: "failed", signal: "SIGTERM" });
+		expect(outputsFor(harness.outputs, started.id)).toEqual([result]);
+		expect(result.exit).toEqual({ code: null, signal: "SIGTERM" });
 	});
 
 	it("keeps partial UTF-8 text and continuation flags across timed chunks", async () => {
 		const harness = createHarness();
-		const started = await start(harness, [
+		const started = start(harness, [
 			"const first = Buffer.from('α\\nβ');",
 			"process.stdout.write(first.subarray(0, 1));",
 			"setTimeout(() => process.stdout.write(first.subarray(1)), 20);",
@@ -153,31 +142,31 @@ describe("monitor runs", () => {
 		const result = await finish(harness, started.id, 6_000);
 		const chunks = outputsFor(harness.outputs, started.id);
 
-		expect(result).toMatchObject({ status: "completed", exitCode: 0 });
+		expect(result.exit).toEqual({ code: 0, signal: null });
 		expect(chunks).toHaveLength(2);
 		expect(chunks[0].chunk).toMatchObject({
 			text: "α\nβγ",
 			startsWithContinuation: false,
 			endsWithPartialLine: true,
 		});
-		expect(chunks[0].chunk.streamEnded).not.toBe(true);
+		expect(chunks[0].exit).toBeUndefined();
 		expect(chunks[1].chunk).toMatchObject({
 			text: "終\n",
 			startsWithContinuation: true,
 			endsWithPartialLine: false,
-			streamEnded: true,
 		});
+		expect(chunks[1]).toBe(result);
 	}, 10_000);
 
 	it("does not cap one logical line across batches", async () => {
 		const harness = createHarness();
 		const first = "a".repeat(32 * 1024);
 		const second = `${"b".repeat(32 * 1024 + 1)}\n`;
-		const started = await start(harness, `process.stdout.write(${JSON.stringify(first)}); setTimeout(() => process.stdout.write(${JSON.stringify(second)}), 2500);`);
+		const started = start(harness, `process.stdout.write(${JSON.stringify(first)}); setTimeout(() => process.stdout.write(${JSON.stringify(second)}), 2500);`);
 		const result = await finish(harness, started.id, 10_000);
 		const chunks = outputsFor(harness.outputs, started.id);
 
-		expect(readFileSync(result.logPath, "utf8")).toBe(first + second);
+		expect(readFileSync(result.run.logPath, "utf8")).toBe(first + second);
 		expect(chunks.some(({ chunk }) => chunk.suppressed === true)).toBe(false);
 		expect(chunks.map(({ chunk }) => chunk.text).join("")).toBe(first + second);
 	}, 15_000);
@@ -185,7 +174,7 @@ describe("monitor runs", () => {
 	it("flushes pending output on stop without an exit wake", async () => {
 		const harness = createHarness();
 		const ready = join(harness.directory, "pending-ready");
-		const started = await start(harness, [
+		const started = start(harness, [
 			"const fs = require('node:fs');",
 			`process.stdout.write('pending', () => fs.writeFileSync(${JSON.stringify(ready)}, 'ready'));`,
 			"setInterval(() => {}, 1000);",
@@ -203,7 +192,7 @@ describe("monitor runs", () => {
 			startsWithContinuation: false,
 			endsWithPartialLine: true,
 		});
-		expect(chunks[0].chunk.streamEnded).not.toBe(true);
+		expect(chunks[0].exit).toBeUndefined();
 		await expect(harness.manager.stop(started.id)).rejects.toThrow("not running");
 		await expect(harness.manager.stop("run-unknown")).rejects.toThrow("not running");
 	});
@@ -218,7 +207,7 @@ describe("monitor runs", () => {
 	it("stays silent while shutting down", async () => {
 		const harness = createHarness();
 		const ready = join(harness.directory, "shutdown-ready");
-		const started = await start(harness, [
+		const started = start(harness, [
 			"const fs = require('node:fs');",
 			`process.stdout.write('pending', () => fs.writeFileSync(${JSON.stringify(ready)}, 'ready'));`,
 			"setInterval(() => {}, 1000);",
@@ -244,7 +233,7 @@ describe("monitor runs", () => {
 		const harness = createHarness();
 		const ready = join(harness.directory, "noise-ready");
 		const finished = join(harness.directory, "noise-finished");
-		const started = await start(harness, [
+		const started = start(harness, [
 			"const fs = require('node:fs');",
 			`const noise = ${JSON.stringify(noise)};`,
 			`process.stdout.write(noise, () => { fs.writeFileSync(${JSON.stringify(ready)}, 'ready'); setTimeout(() => { process.stderr.write('stderr-after\\n'); process.stdout.write('after-noise\\n', () => fs.writeFileSync(${JSON.stringify(finished)}, 'finished')); }, 2000); });`,
@@ -252,21 +241,21 @@ describe("monitor runs", () => {
 
 		await waitFor(() => existsSync(ready));
 		await waitFor(() => outputsFor(harness.outputs, started.id).some(({ chunk }) => chunk.suppressed === true), 6_000);
-		expect(harness.manager.list()).toMatchObject([{ id: started.id, status: "running" }]);
+		expect(harness.manager.list()).toEqual([started]);
 		const result = await finish(harness, started.id);
 		const chunks = outputsFor(harness.outputs, started.id);
 
-		expect(result).toMatchObject({ status: "completed", exitCode: 0 });
+		expect(result.exit).toEqual({ code: 0, signal: null });
 		expect(existsSync(finished)).toBe(true);
-		expect(readFileSync(result.logPath, "utf8")).toBe(`${noise}stderr-after\nafter-noise\n`);
+		expect(readFileSync(result.run.logPath, "utf8")).toBe(`${noise}stderr-after\nafter-noise\n`);
 		expect(chunks.map(({ chunk }) => chunk.text).join("")).not.toContain("RAW-NOISE");
 		expect(chunks.map(({ chunk }) => chunk.text).join("")).not.toContain("LINE-NOISE");
 	}, 15_000);
 
 	it("rejects a command that cannot start", async () => {
 		const harness = createHarness();
-		expect(() => harness.manager.run({ argv: [join(harness.directory, "missing-shell")], command: "missing-shell", cwd: harness.directory }))
-			.toThrow("Could not start");
+		const shell = { shell: join(harness.directory, "missing-shell"), args: [] };
+		expect(() => harness.manager.run({ shell, command: "test", cwd: harness.directory })).toThrow("Could not start");
 		await new Promise((resolve) => setTimeout(resolve, 50));
 		expect(harness.manager.list()).toEqual([]);
 	});
@@ -296,7 +285,7 @@ describe("monitor runs", () => {
 		// On Windows, the background job's fork execs sh, another MSYS program, so sh's Windows parent exits at once and taskkill /t cannot reach it.
 		const shell = getShellConfig();
 		const command = `sh -c '"${process.execPath.replaceAll("\\", "/")}" "${parent.replaceAll("\\", "/")}"' & wait`;
-		harness.manager.run({ ...shellCommand(shell, command), command, cwd: harness.directory });
+		harness.manager.run({ shell, command, cwd: harness.directory });
 		await waitFor(() => existsSync(childReady));
 
 		await harness.manager.shutdown();
@@ -322,8 +311,8 @@ describe("monitor runs", () => {
 		const hostScript = join(harness.directory, "host.mjs");
 		writeFileSync(hostScript, [
 			`import { MonitorManager } from ${JSON.stringify(managerUrl)};`,
-			"const manager = new MonitorManager({ onUpdate: () => {}, onOutput: () => {} });",
-			`manager.run(${JSON.stringify({ ...shellCommand(shell, command), command, cwd: harness.directory })});`,
+			"const manager = new MonitorManager({ onCountChange: () => {}, onOutput: () => {} });",
+			`manager.run(${JSON.stringify({ shell, command, cwd: harness.directory })});`,
 			"setInterval(() => {}, 1000);",
 		].join("\n"));
 		const host = spawn(process.execPath, [hostScript], { stdio: "ignore" });
@@ -337,24 +326,20 @@ describe("monitor runs", () => {
 		const harness = createHarness();
 		const command = `printf 'α終'\n# ${"x".repeat(10_000)}\nprintf done`;
 		const args = ["-e", `process.stdout.write(JSON.stringify([process.argv.slice(1), process.env.${SHELL_COMMAND_ENV_VAR}, process.env.PI_MODEL, process.env.PI_SESSION_FILE]))`];
-		const invocation = shellCommand({ shell: process.execPath, args, commandTransport: "env" }, command, {
-			PI_MODEL: "selected-model", PI_SESSION_FILE: undefined,
+		const started = harness.manager.run({
+			shell: { shell: process.execPath, args, commandTransport: "env" },
+			command, cwd: harness.directory, prefix: "prepare",
+			env: { PI_MODEL: "selected-model", PI_SESSION_FILE: undefined },
 		});
-		const started = harness.manager.run({ ...invocation, command, cwd: harness.directory });
 		const result = await finish(harness, started.id);
-		expect(JSON.parse(readFileSync(result.logPath, "utf8"))).toEqual([[], command, "selected-model", null]);
+		expect(JSON.parse(readFileSync(result.run.logPath, "utf8"))).toEqual([[], `prepare\n${command}`, "selected-model", null]);
 	});
 
-	it("keeps the command out of argv for stdin shells", () => {
-		expect(shellCommand({ shell: "bash", args: ["-s"], commandTransport: "stdin" }, "pwd"))
-			.toMatchObject({ argv: ["bash", "-s"], stdin: "pwd" });
-		expect(shellCommand({ shell: "bash", args: ["-c"] }, "pwd").argv).toEqual(["bash", "-c", "pwd"]);
-	});
-
-	it("passes stdin and closes the stream", async () => {
+	it("passes a command through stdin, not argv, then closes the stream", async () => {
 		const harness = createHarness();
 		const input = "stdin α終\n";
-		const started = await start(harness, [
+		const started = start(harness, [
+			"if (process.argv.length !== 2) process.exit(1);",
 			"process.stdin.setEncoding('utf8');",
 			"let input = '';",
 			"process.stdin.on('data', chunk => input += chunk);",
@@ -362,7 +347,7 @@ describe("monitor runs", () => {
 		].join(" "), input);
 		const result = await finish(harness, started.id);
 
-		expect(result).toMatchObject({ status: "completed", exitCode: 0 });
-		expect(readFileSync(result.logPath, "utf8")).toBe(input);
+		expect(result.exit).toEqual({ code: 0, signal: null });
+		expect(readFileSync(result.run.logPath, "utf8")).toBe(input);
 	});
 });

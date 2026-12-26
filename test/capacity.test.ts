@@ -4,20 +4,15 @@ import { expect, it, vi } from "vitest";
 import { MonitorManager } from "../src/manager.ts";
 
 // Exercise the real run bookkeeping without launching 128 Node processes in CI.
-vi.mock("node:child_process", () => ({
-	spawn: () => Object.assign(new EventEmitter(), { pid: 1 }),
-}));
 vi.mock("../src/process.mjs", () => ({
-	RUN_VARIABLE: "PI_TINY_MONITOR_RUN",
-	watchProcess: vi.fn(),
-	stopProcessTree: vi.fn(),
+	spawnMonitoredShell: () => ({ child: new EventEmitter(), stop: async () => {} }),
 }));
 
 it("allows 128 active monitors, rejects the 129th and reuses a freed slot", async () => {
-	const manager = new MonitorManager({ onUpdate: () => {}, onOutput: () => {} });
+	const manager = new MonitorManager({ onCountChange: () => {}, onOutput: () => {} });
 	const logs: string[] = [];
 	function start() {
-		const run = manager.run({ argv: ["test"], command: "test", cwd: process.cwd() });
+		const run = manager.run({ shell: { shell: "test", args: [] }, command: "test", cwd: process.cwd() });
 		logs.push(run.logPath);
 		return run;
 	}

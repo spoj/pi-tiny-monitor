@@ -12,7 +12,6 @@ import {
 import { getModel } from "@earendil-works/pi-ai/compat";
 import {
 	createAgentSession,
-	createEventBus,
 	DefaultResourceLoader,
 	getAgentDir,
 	ModelRuntime,
@@ -21,39 +20,41 @@ import {
 	type ExtensionAPI,
 } from "@earendil-works/pi-coding-agent";
 
+type ManagerOptions = ConstructorParameters<typeof import("../src/manager.ts").MonitorManager>[0];
+
 const mocks = vi.hoisted(() => {
-	const runSnapshot = {
+	const runInfo = {
 		id: "run-1",
 		command: "printf hello",
 		logPath: "/tmp/pi-run-1.log",
-		status: "running",
+		startedAt: 0,
 	};
-	const runs: Array<Record<string, unknown>> = [];
-	const run = vi.fn((_options: unknown) => runSnapshot);
+	const runs: Array<typeof runInfo> = [];
+	const run = vi.fn((_options: unknown) => runInfo);
 	const stop = vi.fn(async (_id: string) => undefined);
 	const shutdown = vi.fn(async () => undefined);
-	const managers: Array<{ onOutput: (run: any, chunk: any) => void }> = [];
+	const managers: ManagerOptions[] = [];
 	class FakeManager {
-		constructor(options: (typeof managers)[number]) { managers.push(options); }
+		constructor(options: ManagerOptions) { managers.push(options); }
 		list() { return runs; }
 		run = run;
 		stop = stop;
 		shutdown = shutdown;
 	}
-	return { FakeManager, runSnapshot, runs, run, stop, shutdown, managers };
+	return { FakeManager, runInfo, runs, run, stop, shutdown, managers };
 });
 
 vi.mock("../src/manager.ts", () => ({ MonitorManager: mocks.FakeManager }));
 
 function output(text: string, id = "run-1") {
-	mocks.managers.at(-1)!.onOutput({ ...mocks.runSnapshot, id }, { text, startsWithContinuation: false, endsWithPartialLine: false });
+	mocks.managers.at(-1)!.onOutput({ ...mocks.runInfo, id }, { text, startsWithContinuation: false, endsWithPartialLine: false });
 }
 
 const cleanups: Array<() => Promise<void>> = [];
 
 async function setup(mode = "tui") {
 	const { default: piTinyMonitor } = await import("../src/index.ts");
-	const pi = { registerTool: vi.fn(), registerCommand: vi.fn(), on: vi.fn(), events: createEventBus(), sendMessage: vi.fn(), getSettings: vi.fn(() => ({})) };
+	const pi = { registerTool: vi.fn(), registerCommand: vi.fn(), on: vi.fn(), sendMessage: vi.fn(), getSettings: vi.fn(() => ({})) };
 	const ctx = {
 		mode,
 		cwd: "/tmp/parent",
@@ -161,12 +162,20 @@ describe("monitor extension", () => {
 		for (const mode of ["print", "json"]) expect((await setup(mode)).tools).toEqual({});
 	});
 
+	it("shows a footer count only while monitors are active", async () => {
+		const { ctx } = await setup();
+		mocks.managers[0].onCountChange(2);
+		expect(ctx.ui.setStatus).toHaveBeenLastCalledWith("pi-tiny-monitor", "monitors:2");
+		mocks.managers[0].onCountChange(0);
+		expect(ctx.ui.setStatus).toHaveBeenLastCalledWith("pi-tiny-monitor", undefined);
+	});
+
 	it("lists running monitors and stops a picked one", async () => {
 		const { pi, ctx } = await setup();
 		const { handler } = pi.registerCommand.mock.calls.find(([name]) => name === "monitors")![1];
 		await handler("", ctx);
 		expect(ctx.ui.notify).toHaveBeenLastCalledWith("No monitors running", "info");
-		mocks.runs.push({ ...mocks.runSnapshot, command: "printf hello\nprintf more", startedAt: Date.now() - 120_000 });
+		mocks.runs.push({ ...mocks.runInfo, command: "printf hello\nprintf more", startedAt: Date.now() - 120_000 });
 		await handler("", ctx);
 		expect(ctx.ui.notify).toHaveBeenLastCalledWith("run-1 · 2m · printf hello", "info");
 		await handler("stop", ctx);
@@ -202,7 +211,9 @@ describe("monitor extension", () => {
 				sessionManager: { getSessionId: () => "id", getSessionFile: () => undefined },
 			});
 			expect(create).not.toHaveBeenCalled();
-			expect(mocks.run.mock.calls[0][0]).toMatchObject({ argv: [process.execPath, "-c", "prepare\nrun"] });
+			expect(mocks.run.mock.calls[0][0]).toMatchObject({
+				shell: { shell: process.execPath, args: ["-c"] }, command: "run", prefix: "prepare",
+			});
 		} finally {
 			create.mockRestore();
 		}
@@ -248,7 +259,7 @@ describe("monitor extension", () => {
 	it("delivers live flags and final log paths", async () => {
 		const { pi, deliver } = await setup();
 		const options = mocks.managers[0];
-		options.onOutput(mocks.runSnapshot, {
+		options.onOutput(mocks.runInfo, {
 			text: "partial",
 			startsWithContinuation: true,
 			endsWithPartialLine: true,
@@ -258,12 +269,11 @@ describe("monitor extension", () => {
 		expect(liveText).toContain("[run-1 · continues previous line · last line incomplete]");
 		expect(liveText).toContain("]\npartial");
 
-		options.onOutput({ ...mocks.runSnapshot, status: "completed", exitCode: 0 }, {
+		options.onOutput(mocks.runInfo, {
 			text: "",
 			startsWithContinuation: false,
 			endsWithPartialLine: false,
-			streamEnded: true,
-		});
+		}, { code: 0, signal: null });
 		const finalText = deliver().content;
 		expect(finalText).toContain("[run-1 · status: completed · exit code: 0 · log: /tmp/pi-run-1.log]");
 		expect(finalText.endsWith("]\n")).toBe(true);
@@ -307,8 +317,8 @@ describe("monitor extension", () => {
 	it("keeps batches isolated between sessions", async () => {
 		const first = await setup();
 		const second = await setup();
-		mocks.managers[0].onOutput(mocks.runSnapshot, { text: "first session", startsWithContinuation: false, endsWithPartialLine: false });
-		mocks.managers[1].onOutput(mocks.runSnapshot, { text: "second session", startsWithContinuation: false, endsWithPartialLine: false });
+		mocks.managers[0].onOutput(mocks.runInfo, { text: "first session", startsWithContinuation: false, endsWithPartialLine: false });
+		mocks.managers[1].onOutput(mocks.runInfo, { text: "second session", startsWithContinuation: false, endsWithPartialLine: false });
 		expect(first.deliver().content).not.toContain("second session");
 		expect(second.deliver().content).not.toContain("first session");
 	});
@@ -319,8 +329,8 @@ describe("monitor extension", () => {
 		expect(pi.sendMessage).not.toHaveBeenCalled();
 
 		mocks.runs.push(
-			mocks.runSnapshot,
-			{ ...mocks.runSnapshot, id: "run-3", command: "letmeknow --session happy-wren listen", logPath: "/tmp/pi-run-3.log" },
+			mocks.runInfo,
+			{ ...mocks.runInfo, id: "run-3", command: "letmeknow --session happy-wren listen", logPath: "/tmp/pi-run-3.log" },
 		);
 		event("session_compact")({}, ctx);
 		expect(pi.sendMessage).toHaveBeenCalledOnce();
@@ -336,7 +346,7 @@ describe("monitor extension", () => {
 
 	it("includes the suppression reason once with the log", async () => {
 		const { deliver } = await setup();
-		mocks.managers[0].onOutput(mocks.runSnapshot, {
+		mocks.managers[0].onOutput(mocks.runInfo, {
 			text: "output limit exceeded",
 			startsWithContinuation: false,
 			endsWithPartialLine: false,
@@ -449,7 +459,7 @@ describe("batched delivery through AgentSession", () => {
 		finish(0);
 		await active;
 
-		mocks.runs.push({ ...mocks.runSnapshot, command: "letmeknow --session happy-wren listen" });
+		mocks.runs.push({ ...mocks.runInfo, command: "letmeknow --session happy-wren listen" });
 		await session.compact();
 		const entries = session.sessionManager.getBranch();
 		expect(entries.at(-2)?.type).toBe("compaction");
@@ -460,7 +470,7 @@ describe("batched delivery through AgentSession", () => {
 
 	it("steers running monitors into the current run after a compaction", async () => {
 		const { session, requests, streams, start, finish } = await setupAgent();
-		mocks.runs.push({ ...mocks.runSnapshot, command: "letmeknow --session happy-wren listen" });
+		mocks.runs.push({ ...mocks.runInfo, command: "letmeknow --session happy-wren listen" });
 		const active = start();
 		await vi.waitFor(() => expect(streams).toHaveLength(1));
 		await session.extensionRunner.emit({ type: "session_compact" } as never);

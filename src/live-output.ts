@@ -13,7 +13,7 @@ type SanitizerState = "text" | "escape" | "intermediate" | "csi" | "osc" | "stri
 const ST_ONLY_STRINGS = new Set([0x90, 0x98, 0x9e, 0x9f]);
 
 const BATCH_MS = 2_000;
-const RAW_BATCH_LIMIT = 50 * 1024;
+export const LIVE_BATCH_BYTES = 50 * 1024;
 const NEWLINE_LIMIT = 500;
 const NEWLINE_WINDOW_MS = 10_000;
 
@@ -36,7 +36,7 @@ export class LiveOutput {
 
 	append(chunk: Buffer): void {
 		if (this.closed || chunk.length === 0) return;
-		if (this.rawBatchBytes + chunk.length > RAW_BATCH_LIMIT) return this.suppress();
+		if (this.rawBatchBytes + chunk.length > LIVE_BATCH_BYTES) return this.suppress();
 
 		this.rawBatchBytes += chunk.length;
 		if (this.timer === undefined) this.timer = setTimeout(() => this.flush(), BATCH_MS);
@@ -78,7 +78,7 @@ export class LiveOutput {
 	}
 
 	private accept(text: string): void {
-		if (Buffer.byteLength(this.pending, "utf8") + Buffer.byteLength(text, "utf8") > RAW_BATCH_LIMIT) return this.suppress();
+		if (Buffer.byteLength(this.pending, "utf8") + Buffer.byteLength(text, "utf8") > LIVE_BATCH_BYTES) return this.suppress();
 		const now = Date.now();
 		this.newlineTimes = this.newlineTimes.filter((time) => now - time < NEWLINE_WINDOW_MS);
 		let newlines = 0;
