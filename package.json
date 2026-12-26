@@ -1,17 +1,25 @@
 {
   "name": "pi-tiny-monitor",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Background monitored commands for Pi",
   "type": "module",
-  "keywords": ["pi-package"],
+  "keywords": [
+    "pi-package"
+  ],
   "license": "MIT",
-  "files": ["README.md", "CHANGELOG.md", "src"],
+  "files": [
+    "README.md",
+    "CHANGELOG.md",
+    "src"
+  ],
   "repository": {
     "type": "git",
     "url": "git+https://github.com/spoj/pi-tiny-monitor.git"
   },
   "pi": {
-    "extensions": ["./src/index.ts"]
+    "extensions": [
+      "./src/index.ts"
+    ]
   },
   "scripts": {
     "test": "vitest run",

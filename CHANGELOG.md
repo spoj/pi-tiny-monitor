@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.4.1]
+
+- Respawn the crash watchdog if it exits unexpectedly and re-register surviving runs. Handle stopping runs cleanly when the watchdog is already gone.
+
 ## [0.4.0]
 
 - **Breaking:** Removed the `pi-tiny-monitor:run` extension event and its direct argv, raw output, and run-handle API. The `monitor` and `monitor_stop` tools and `/monitors` are unchanged. If you use `pi-tiny-monitor-sub` 0.4.x, update it to 0.5.0 or later before updating this package.
